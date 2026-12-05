@@ -3599,7 +3599,7 @@ class TaskProcessor:
             task_logger.warning(f'YouTube 自动字幕去滚动跳过: {type(exc).__name__}')
 
     def _skip_unavailable_source_subtitles(self, task_id, task, task_dir, task_logger):
-        """Only explicit empty track metadata + no subtitle artifacts is normal absence."""
+        """Require explicit absence of caption tracks and no subtitle artifacts."""
         if _is_asr_enabled(self.config):
             return False
         if task.get('subtitle_path_original') or task.get('subtitle_path_translated'):
@@ -3622,9 +3622,13 @@ class TaskProcessor:
             metadata_path = task.get('metadata_json_path_local') or os.path.join(task_dir, 'metadata.json')
             with open(metadata_path, encoding='utf-8') as metadata_file:
                 metadata = json.load(metadata_file)
-            if not all(key in metadata and isinstance(metadata[key], dict) and not metadata[key]
-                       for key in ('subtitles', 'automatic_captions')):
+            if not isinstance(metadata, dict):
                 return False
+            for key in ('subtitles', 'automatic_captions'):
+                tracks = metadata.get(key)
+                # yt-dlp's live_chat is chat replay, not a caption track.
+                if not isinstance(tracks, dict) or any(track != 'live_chat' for track in tracks):
+                    return False
         except (OSError, ValueError, TypeError):
             return False
         updates = {'subtitle_warning_message': 'no_source_subtitle'}

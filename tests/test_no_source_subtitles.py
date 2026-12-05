@@ -10,6 +10,9 @@ from unittest.mock import patch
 from modules import task_manager as tm
 
 
+LIVE_CHAT = {'live_chat': [{'ext': 'json', 'protocol': 'youtube_live_chat_replay'}]}
+
+
 class NoSourceSubtitleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -35,6 +38,13 @@ class NoSourceSubtitleTests(unittest.TestCase):
                                                      side_effect=AssertionError('must not burn')))
 
     def test_no_source_translation_continues_with_persistent_warning(self):
+        self._assert_normal_no_source()
+
+    def test_live_chat_only_is_not_a_source_caption(self):
+        self.metadata.write_text(json.dumps({'subtitles': LIVE_CHAT, 'automatic_captions': {}}))
+        self._assert_normal_no_source()
+
+    def _assert_normal_no_source(self):
         self.assertTrue(self.processor._translate_subtitle('offline', self.logger))
         self.assertEqual(self.task.get('subtitle_warning_message'), 'no_source_subtitle')
         for _ in range(2):
@@ -46,6 +56,13 @@ class NoSourceSubtitleTests(unittest.TestCase):
     def test_preflight_does_not_misclassify_missing_download_or_damaged_files(self):
         for metadata, artifact in [
             ({'subtitles': {'en': [{'ext': 'srt'}]}, 'automatic_captions': {}}, None),
+            ({'subtitles': {**LIVE_CHAT, 'en': [{'ext': 'srt'}]}, 'automatic_captions': {}}, None),
+            ({'subtitles': LIVE_CHAT, 'automatic_captions': {'en': [{'ext': 'vtt'}]}}, None),
+            ({'subtitles': LIVE_CHAT}, None),
+            ({'subtitles': LIVE_CHAT, 'automatic_captions': []}, None),
+            ({'subtitles': ['live_chat'], 'automatic_captions': {}}, None),
+            (['subtitles', 'automatic_captions'], None),
+            ({'subtitles': LIVE_CHAT, 'automatic_captions': {}}, 'video.en.vtt.part'),
             ({'subtitles': {}, 'automatic_captions': {'en': [{'ext': 'vtt'}]}}, None),
             ({}, None),
             ({'subtitles': {}, 'automatic_captions': {}}, 'video.en.srt'),
@@ -84,6 +101,22 @@ class NoSourceSubtitleTests(unittest.TestCase):
         self.task['subtitle_warning_message'] = 'subtitle_embed_failed'
         self.assertIsNone(self.processor._prepare_subtitle_for_upload('offline', self.logger))
         self.assertEqual(self.task['subtitle_warning_message'], 'subtitle_embed_failed')
+
+    def test_live_chat_does_not_bypass_asr_or_recorded_failures(self):
+        self.metadata.write_text(json.dumps({'subtitles': LIVE_CHAT, 'automatic_captions': {}}))
+        for task_updates, asr_enabled in [
+            ({}, True),
+            ({'error_category': 'download_failed'}, False),
+            ({'subtitle_qc_failed': 1}, False),
+            ({'subtitle_quality_state': 'degraded'}, False),
+            ({'subtitle_warning_message': 'subtitle_embed_failed'}, False),
+        ]:
+            with self.subTest(task_updates=task_updates, asr_enabled=asr_enabled):
+                self.processor.config['SPEECH_RECOGNITION_ENABLED'] = asr_enabled
+                task = dict(self.task, **task_updates)
+                self.assertFalse(self.processor._skip_unavailable_source_subtitles(
+                    'offline', task, str(self.directory), self.logger))
+                self.assertNotEqual(self.task.get('subtitle_warning_message'), 'no_source_subtitle')
 
     def test_restart_preserves_absence_warning(self):
         import sqlite3
@@ -137,9 +170,15 @@ from test_retry_recovery_fixes import RetryRecoveryFixesTests, TID
 
 class NoSourceEntryTests(RetryRecoveryFixesTests):
     def test_no_source_start_retry_force_and_batch_preserve_auto_mode(self):
+        self._assert_no_source_entries({})
+
+    def test_live_chat_only_start_retry_force_and_batch_preserve_auto_mode(self):
+        self._assert_no_source_entries(LIVE_CHAT)
+
+    def _assert_no_source_entries(self, subtitles):
         (self.dir / 'video.en.srt').unlink()
         metadata = self.dir / 'metadata.json'
-        metadata.write_text(json.dumps({'subtitles': {}, 'automatic_captions': {}}))
+        metadata.write_text(json.dumps({'subtitles': subtitles, 'automatic_captions': {}}))
         for entry in ('start', 'force', 'batch'):
             for auto in (False, True):
                 with self.subTest(entry=entry, auto=auto):
