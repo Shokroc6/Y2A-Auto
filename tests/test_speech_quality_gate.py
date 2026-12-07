@@ -1195,8 +1195,9 @@ class CheckpointGateConsistencyTests(unittest.TestCase):
 
 
 class _FakeCursor:
-    def __init__(self, rows):
+    def __init__(self, rows, rowcount=-1):
         self._rows = rows
+        self.rowcount = rowcount
 
     def fetchall(self):
         return self._rows
@@ -1213,7 +1214,7 @@ class _FakeConnection:
         self.statements.append((' '.join(str(sql).split()), params))
         if str(sql).lstrip().upper().startswith('SELECT'):
             return _FakeCursor(self.rows)
-        return _FakeCursor([])
+        return _FakeCursor([], rowcount=1)
 
     def commit(self):
         self.committed = True
