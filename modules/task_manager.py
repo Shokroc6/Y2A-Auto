@@ -13,7 +13,7 @@ import shutil
 import threading
 import gc
 import shlex
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 import re
 import unicodedata
@@ -233,7 +233,9 @@ def _convert_vtt_text_to_srt_text(vtt_content: str) -> str:
             optimized_cues.append({
                 'start': previous_cue['start'],
                 'end': cue['end'],
-                'text': cue['text'],
+                # 保留带内联时间戳的完整滚动 cue；短 cue 只是 YouTube 的
+                # 窗口刷新标记，不能用它的文本覆盖前一个完整 cue。
+                'text': previous_cue['text'],
             })
             consumed_indices.add(index - 1)
             consumed_indices.add(index)
@@ -283,7 +285,10 @@ _ACTIVE_TASK_IDS = set()
 _ACTIVE_TASKS_LOCK = threading.Lock()
 # Count in-flight burns through fallback and output handoff, separately from task admission.
 _ACTIVE_SUBTITLE_BURNS = {}
+_SUBTITLE_BURNS_LOCK = threading.Lock()
 _TASK_SCHEDULING_LOCK = threading.RLock()
+# 全局 TaskProcessor 的创建、刷新和关闭必须串行，避免并发初始化出多个 scheduler。
+_GLOBAL_TASK_PROCESSOR_LOCK = threading.RLock()
 
 
 def get_task_cancel_event(task_id):
@@ -1107,10 +1112,27 @@ def _infer_completed_stages_from_task(task, config=None):
     return completed
 
 
+def _needs_cover_moderation(task, config=None):
+    config = config or {}
+    if (not task or not config.get('CONTENT_MODERATION_ENABLED', False)
+            or not config.get('CONTENT_MODERATION_COVER_ENABLED', False)):
+        return False
+    moderation = _safe_json_loads(task.get('moderation_result'), {})
+    cover = moderation.get('cover') if isinstance(moderation, dict) else None
+    if not isinstance(cover, dict) or not isinstance(cover.get('pass'), bool):
+        return True
+    if cover['pass']:
+        return cover.get('status') != 'passed'
+    return cover.get('status') != 'rejected'
+
+
 def _get_completed_stages(task, config=None):
     cp = _parse_pipeline_checkpoint(task.get(PIPELINE_CHECKPOINT_FIELD) if task else None)
     completed = set(cp.get('completed', []) or [])
     completed |= _infer_completed_stages_from_task(task, config)
+    # Legacy placeholders and disabled cover checks cannot satisfy the new policy.
+    if _needs_cover_moderation(task, config):
+        completed.discard(PIPELINE_STAGE_MODERATE_CONTENT)
     # 差集修正：checkpoint 只能做并集，而 ``_infer_completed_stages_from_task``
     # 只能**加**阶段、无法移除 checkpoint 里已有的项。于是「上一轮已写入
     # translate_subtitle、本轮被门控拒绝」的任务仍会带着该阶段被判定完成，
@@ -1305,7 +1327,7 @@ def publish_task_event(event_type='refresh', data=None):
     event_payload = {
         'type': event_type,
         'data': data or {},
-        'timestamp': datetime.utcnow().isoformat()
+        'timestamp': datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
     }
     _emit_task_event(event_payload)
 
@@ -1769,7 +1791,17 @@ def update_task(task_id, silent=False, **kwargs):
     # 记录状态变化
     status_changed = 'status' in kwargs
     new_status = kwargs.get('status') if status_changed else None
-    
+
+    # 放弃操作由调用方通过 FAILED + 用户主动放弃任务表示。先设置取消事件，
+    # 这样活动 worker 在最终状态写入前仍可观察到取消请求。
+    abandon_requested = (
+        status_changed
+        and new_status == TASK_STATES['FAILED']
+        and '主动放弃' in str(kwargs.get('error_message') or '')
+    )
+    if abandon_requested:
+        request_task_cancel(task_id)
+
     # 添加更新时间
     kwargs['updated_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -1820,6 +1852,12 @@ def update_task(task_id, silent=False, **kwargs):
     if not filtered_kwargs:
         return False
 
+    # Keep cancellation signaling independent of database connection and writes.
+    guard_cancellation = status_changed and new_status != TASK_STATES['FAILED']
+    if guard_cancellation and is_task_cancelled(task_id):
+        logger.info(f"任务 {task_id} 已请求取消，忽略状态回写: {new_status}")
+        return False
+
     # 构建SQL更新语句
     set_clause = ', '.join(ALLOWED_COLUMNS[key] for key, _ in filtered_items)
     values = [value for _, value in filtered_items]
@@ -1836,6 +1874,9 @@ def update_task(task_id, silent=False, **kwargs):
                     f'UPDATE tasks SET {set_clause} WHERE id = ?',
                     values
                 )
+                if guard_cancellation and is_task_cancelled(task_id):
+                    conn.rollback()
+                    return False
                 conn.commit()
 
                 event_type = 'task_updated'
@@ -2403,43 +2444,45 @@ def reset_stuck_tasks(skip_active=False, cancel_active=False):
                 old_status = task[1]
                 updated_at = task[2]
 
-                with _ACTIVE_TASKS_LOCK:
+                with _SUBTITLE_BURNS_LOCK:
                     if task_id in _ACTIVE_SUBTITLE_BURNS:
                         continue
 
-                if skip_active and _is_task_active(task_id):
-                    # UPOS PUT has its own finite recovery deadline. A stale DB
-                    # timestamp is not evidence that this active transfer hung.
-                    if cancel_active and not getattr(get_task_cancel_event(task_id), '_upos_recovery_active', False):
-                        request_task_cancel(task_id)
-                    logger.warning(
-                        f"任务 {task_id[:8]}... 仍处于活动线程中，已跳过自动重置"
-                    )
-                    continue
+                    if skip_active and _is_task_active(task_id):
+                        # UPOS PUT has its own finite recovery deadline. A stale DB
+                        # timestamp is not evidence that this active transfer hung.
+                        if cancel_active and not getattr(get_task_cancel_event(task_id), '_upos_recovery_active', False):
+                            request_task_cancel(task_id)
+                        logger.warning(
+                            f"任务 {task_id[:8]}... 仍处于活动线程中，已跳过自动重置"
+                        )
+                        continue
                 
-                # 重置为失败状态；同时清理字幕质检/质量结局标记，
-                # 避免重跑时被残留标记永久锁死。
-                conn.execute('''
-                    UPDATE tasks 
-                    SET status = ?, error_message = ?, updated_at = ?,
-                        subtitle_qc_failed = 0,
-                        subtitle_qc_reason = NULL,
-                        subtitle_qc_score = NULL,
-                        subtitle_qc_checked_at = NULL,
-                        subtitle_quality_state = NULL,
-                        asr_warning_message = NULL,
-                        subtitle_warning_message = CASE WHEN subtitle_warning_message = 'no_source_subtitle'
-                           THEN subtitle_warning_message ELSE NULL END
-                    WHERE id = ?
-                ''', (TASK_STATES['FAILED'], 
-                      f"任务超时重置 (原状态: {old_status})",
-                      datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                      task_id))
-                reset_count += 1
+                    # 重置为失败状态；同时清理字幕质检/质量结局标记，
+                    # 避免重跑时被残留标记永久锁死。
+                    reset = conn.execute('''
+                        UPDATE tasks
+                        SET status = ?, error_message = ?, updated_at = ?,
+                            subtitle_qc_failed = 0,
+                            subtitle_qc_reason = NULL,
+                            subtitle_qc_score = NULL,
+                            subtitle_qc_checked_at = NULL,
+                            subtitle_quality_state = NULL,
+                            asr_warning_message = NULL,
+                            subtitle_warning_message = CASE WHEN subtitle_warning_message = 'no_source_subtitle'
+                               THEN subtitle_warning_message ELSE NULL END
+                        WHERE id = ? AND status = ? AND updated_at = ?
+                    ''', (TASK_STATES['FAILED'],
+                          f"任务超时重置 (原状态: {old_status})",
+                          datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                          task_id, old_status, updated_at))
+                    conn.commit()
+                    if not reset.rowcount:
+                        continue
+                    reset_count += 1
                 
-                logger.info(f"重置任务 {task_id[:8]}... 从 {old_status} 到 failed")
+                    logger.info(f"重置任务 {task_id[:8]}... 从 {old_status} 到 failed")
             
-            conn.commit()
             return reset_count
         else:
             logger.info("没有发现卡住的任务")
@@ -2538,15 +2581,20 @@ class TaskProcessor:
             f"最大并发上传: {self._current_max_concurrent_uploads}"
         )
 
-        # 断点续跑：仅在进程生命周期内执行一次，避免配置变更重建处理器时干扰运行中任务
-        global _RESUME_RECOVERY_DONE
-        if not _RESUME_RECOVERY_DONE:
-            try:
-                recover_interrupted_tasks_to_pending()
-            finally:
-                _RESUME_RECOVERY_DONE = True
+        try:
+            # 断点续跑：仅在进程生命周期内执行一次，避免配置变更重建处理器时干扰运行中任务
+            global _RESUME_RECOVERY_DONE
+            if not _RESUME_RECOVERY_DONE:
+                try:
+                    recover_interrupted_tasks_to_pending()
+                finally:
+                    _RESUME_RECOVERY_DONE = True
 
-        self._register_periodic_jobs()
+            self._register_periodic_jobs()
+        except Exception:
+            # scheduler 已启动但初始化后续步骤失败时，必须回收它再向调用方抛错。
+            self.shutdown()
+            raise
 
     def _register_periodic_jobs(self):
         """注册或刷新周期性任务。"""
@@ -2618,9 +2666,10 @@ class TaskProcessor:
 
     def refresh_config(self, config=None):
         """刷新运行时配置，而不是重建处理器实例。"""
-        self.config = dict(config or {})
-        self._register_periodic_jobs()
-        self._refresh_runtime_limits(force=False)
+        with _GLOBAL_TASK_PROCESSOR_LOCK:
+            self.config = dict(config or {})
+            self._register_periodic_jobs()
+            self._refresh_runtime_limits(force=False)
 
     def _enqueue_task_retry(self, task_id, delay_seconds=2):
         """为未抢到执行位的任务注册一次延迟重试，避免创建等待线程。"""
@@ -2648,17 +2697,18 @@ class TaskProcessor:
     
     def shutdown(self):
         """安全关闭调度器"""
-        try:
-            if self.scheduler:
-                # 防止对未运行的调度器调用shutdown引发异常
-                self.scheduler.shutdown(wait=False)
-        except SchedulerNotRunningError:
-            # 已经停止则忽略
-            pass
-        except Exception as e:
-            logger.warning(f"关闭任务处理器时发生异常: {e}")
-        finally:
-            logger.info("任务处理器已关闭")
+        with _GLOBAL_TASK_PROCESSOR_LOCK:
+            try:
+                if self.scheduler:
+                    # 防止对未运行的调度器调用shutdown引发异常
+                    self.scheduler.shutdown(wait=False)
+            except SchedulerNotRunningError:
+                # 已经停止则忽略
+                pass
+            except Exception as e:
+                logger.warning(f"关闭任务处理器时发生异常: {e}")
+            finally:
+                logger.info("任务处理器已关闭")
     
     def schedule_task(self, task_id):
         """
@@ -2690,7 +2740,7 @@ class TaskProcessor:
                     logger.error(f"任务 {task_id} 不存在")
                     return None
 
-                if task['status'] not in [TASK_STATES['PENDING'], TASK_STATES['FAILED']]:
+                if is_task_cancelled(task_id) or task['status'] not in [TASK_STATES['PENDING'], TASK_STATES['FAILED']]:
                     logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能调度")
                     return None
 
@@ -3437,6 +3487,9 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
             # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
             'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
             'FALLBACK_OPENAI_BASE_URL': self.config.get('FALLBACK_OPENAI_BASE_URL', ''),
@@ -5197,7 +5250,7 @@ class TaskProcessor:
         return r'\N'.join(line.replace('{', r'\{').replace('}', r'\}') for line in literal.split('\n'))
 
     @classmethod
-    def _compose_ass_dialogue_text(cls, lines, override_font_size=None):
+    def _compose_ass_dialogue_text(cls, lines, override_font_size=None, override_outline=None, override_shadow=None):
         escaped_lines = [
             cls._escape_ass_text_line(line)
             for line in (lines or [])
@@ -5214,7 +5267,16 @@ class TaskProcessor:
             override_font_size = 0
         if override_font_size <= 0:
             return payload
-        return f"{{\\fs{override_font_size}}}{payload}"
+        tags = [f"\\fs{override_font_size}"]
+        for name, value in (("bord", override_outline), ("shad", override_shadow)):
+            if value is not None:
+                try:
+                    number = float(value)
+                    if number == number and number not in (float('inf'), float('-inf')):
+                        tags.append(f"\\{name}{cls._format_ass_number(number)}")
+                except Exception:
+                    pass
+        return f"{{{''.join(tags)}}}{payload}"
 
     @classmethod
     def _build_streaming_ass_style(cls, video_width, video_height, style_overrides=None):
@@ -5283,7 +5345,16 @@ class TaskProcessor:
 
     @staticmethod
     def _sanitize_ass_font_name(font_family):
-        return str(font_family or 'Arial').replace('\r', ' ').replace('\n', ' ').strip() or 'Arial'
+        # FontName is embedded in force_style, where commas are field separators.
+        return (
+            str(font_family or 'Arial')
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace(',', ' ')
+            .replace('\\', '/')
+            .strip()
+            or 'Arial'
+        )
 
     @classmethod
     def _resolve_streaming_srt_template_height(cls, video_width, video_height):
@@ -5457,6 +5528,7 @@ class TaskProcessor:
         cues = engine.parse_srt(subtitle_text or '')
         if not cues:
             return []
+        cues = engine.remove_rollup_duplicates(cues)
         total_duration = max(float(cue.get('end', 0.0) or 0.0) for cue in cues)
         # Rendering should preserve validated subtitle content. Hallucination cleanup
         # is part of the ASR generation pipeline and is too destructive here,
@@ -5578,11 +5650,10 @@ class TaskProcessor:
             # but the partitioner still prefers fewer balanced lines.
             max_lines = 5
         else:
-            # Hard-coded to 1 line for landscape captions. The single-line
-            # priority logic will scale the font down when needed; only if the
-            # text still does not fit will an overflow warning be emitted.
+            # Keep short landscape cues on one line, but allow a balanced
+            # two-line fallback after the minimum safe font size is reached.
             max_line_length = int(cls._clamp(max_line_length, 18.0, 22.0))
-            max_lines = 1
+            max_lines = 2
         return max_line_length, max_lines
 
     @staticmethod
@@ -5757,7 +5828,7 @@ class TaskProcessor:
         if fits:
             return True
 
-        _, override_fits = cls._resolve_safe_override_font_size(
+        _, _, _, override_fits = cls._resolve_safe_override_font_size(
             lines,
             usable_width,
             font_size,
@@ -5963,6 +6034,7 @@ class TaskProcessor:
         font_size,
         outline,
         shadow,
+        max_lines=2,
     ):
         rescue_line_length = int(round(
             cls._estimate_safe_line_units(
@@ -5979,7 +6051,8 @@ class TaskProcessor:
         ))
 
         best_lines = []
-        for line_count in (3, 4):
+        line_limit = max(2, int(max_lines or 2))
+        for line_count in range(2, line_limit + 1):
             candidate_lines = cls._build_optimal_multiline_partition(
                 normalized,
                 max_line_length=rescue_line_length,
@@ -6080,7 +6153,7 @@ class TaskProcessor:
             shadow,
         )
         if fits or max_width <= 0:
-            return None, True
+            return None, None, None, True
 
         min_font_size = max(
             float(cls._ASS_OVERRIDE_FONT_SIZE_MIN),
@@ -6093,14 +6166,26 @@ class TaskProcessor:
         target_font_size = min(float(font_size), target_font_size)
         target_font_size = float(int(max(1, round(target_font_size))))
         if target_font_size >= float(font_size):
-            return None, False
+            return None, None, None, False
 
-        adjusted_outline = cls._clamp(
-            target_font_size * cls._ASS_OVERRIDE_OUTLINE_RATIO,
-            cls._ASS_OVERRIDE_OUTLINE_MIN,
-            cls._ASS_OVERRIDE_OUTLINE_MAX,
+        # Keep the configured outline/shadow proportions when a cue shrinks.
+        # A disabled style component stays disabled in the inline override.
+        outline_ratio = float(outline) / max(1.0, float(font_size))
+        shadow_ratio = float(shadow) / max(1.0, float(font_size))
+        adjusted_outline = (
+            0.0
+            if float(outline) <= 0.0
+            else cls._clamp(
+                target_font_size * outline_ratio,
+                0.0,
+                cls._ASS_OVERRIDE_OUTLINE_MAX,
+            )
         )
-        adjusted_shadow = cls._clamp(target_font_size * 0.016, 0.7, 1.35)
+        adjusted_shadow = (
+            0.0
+            if float(shadow) <= 0.0
+            else cls._clamp(target_font_size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
+        )
         adjusted_fits, _, _, _ = cls._check_ass_lines_width_safety(
             lines,
             usable_width,
@@ -6108,7 +6193,7 @@ class TaskProcessor:
             adjusted_outline,
             adjusted_shadow,
         )
-        return target_font_size, adjusted_fits
+        return target_font_size, adjusted_outline, adjusted_shadow, adjusted_fits
 
     @classmethod
     def _resolve_single_line_scaled_font(
@@ -6142,15 +6227,17 @@ class TaskProcessor:
             return None, None, None
 
         def _fits_at_size(size):
-            test_outline = cls._clamp(
-                size * cls._ASS_OUTLINE_RATIO,
-                cls._ASS_OUTLINE_MIN,
-                cls._ASS_OUTLINE_MAX,
+            outline_ratio = float(outline) / max(1.0, float(font_size))
+            shadow_ratio = float(shadow) / max(1.0, float(font_size))
+            test_outline = (
+                0.0
+                if float(outline) <= 0.0
+                else cls._clamp(size * outline_ratio, 0.0, cls._ASS_OVERRIDE_OUTLINE_MAX)
             )
-            test_shadow = cls._clamp(
-                size * cls._ASS_SHADOW_RATIO,
-                cls._ASS_SHADOW_MIN,
-                cls._ASS_SHADOW_MAX,
+            test_shadow = (
+                0.0
+                if float(shadow) <= 0.0
+                else cls._clamp(size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
             )
             fits, _, _, _ = cls._check_ass_lines_width_safety(
                 single_line,
@@ -6182,15 +6269,17 @@ class TaskProcessor:
         if best_size < min_allowed_font:
             return None, None, None
 
-        best_outline = cls._clamp(
-            best_size * cls._ASS_OUTLINE_RATIO,
-            cls._ASS_OUTLINE_MIN,
-            cls._ASS_OUTLINE_MAX,
+        outline_ratio = float(outline) / max(1.0, float(font_size))
+        shadow_ratio = float(shadow) / max(1.0, float(font_size))
+        best_outline = (
+            0.0
+            if float(outline) <= 0.0
+            else cls._clamp(best_size * outline_ratio, 0.0, cls._ASS_OVERRIDE_OUTLINE_MAX)
         )
-        best_shadow = cls._clamp(
-            best_size * cls._ASS_SHADOW_RATIO,
-            cls._ASS_SHADOW_MIN,
-            cls._ASS_SHADOW_MAX,
+        best_shadow = (
+            0.0
+            if float(shadow) <= 0.0
+            else cls._clamp(best_size * shadow_ratio, 0.0, cls._ASS_SHADOW_MAX)
         )
         return best_size, best_outline, best_shadow
 
@@ -6215,6 +6304,11 @@ class TaskProcessor:
         if cls._is_latin_word_char(left_char) and cls._is_latin_word_char(right_char):
             return True
         if left_char in '([{【（《“‘' or right_char in ')]}】）》」』”’':
+            return True
+        # Do not start a wrapped line with sentence punctuation. Keeping the
+        # punctuation attached to the preceding line also matches libass's
+        # visual rhythm for CJK captions.
+        if right_char in '.,!?;:，。！？；：、…':
             return True
         if left_char.isdigit() and right_char.isascii() and right_char.isalpha():
             return True
@@ -6578,6 +6672,8 @@ class TaskProcessor:
             cls._ASS_LANDSCAPE_SINGLE_LINE_LIMIT_MIN,
             cls._ASS_LANDSCAPE_SINGLE_LINE_LIMIT_MAX,
         ))
+        override_outline = None
+        override_shadow = None
 
         # Single-line priority: keep the whole cue on one line if it fits,
         # optionally scaling the font down within the configured range.
@@ -6611,6 +6707,8 @@ class TaskProcessor:
                     ass_text = cls._compose_ass_dialogue_text(
                         wrapped_lines,
                         override_font_size=wrap_meta['font_override'],
+                        override_outline=scaled_outline,
+                        override_shadow=scaled_shadow,
                     )
                     return (ass_text, wrap_meta) if return_meta else ass_text
                 wrapped_lines = cls._build_wrapped_lines_for_ass(
@@ -6682,9 +6780,8 @@ class TaskProcessor:
                     wrap_meta['forced_wrap'] = True
                     fits = portrait_fallback_fits
 
-        # Landscape captions are hard-coded to a single line. Only attempt
-        # multi-line rescue fallbacks when the layout explicitly allows more
-        # than one line (e.g. caller passed prefer_single_line=False).
+        # Landscape captions prefer a single line, then use a balanced
+        # two-line rescue when the configured minimum font still overflows.
         if not fits and not is_portrait and 1 < max_lines < 4:
             landscape_rescue_lines, landscape_rescue_fits = cls._find_landscape_rescue_lines(
                 normalized,
@@ -6693,6 +6790,7 @@ class TaskProcessor:
                 font_size=font_size,
                 outline=outline,
                 shadow=shadow,
+                max_lines=max_lines,
             )
             if landscape_rescue_lines:
                 candidate_lines = landscape_rescue_lines
@@ -6702,7 +6800,7 @@ class TaskProcessor:
                 rescue_lines, rescue_fits = cls._find_safe_hard_wrap_lines(
                     normalized,
                     max_line_length=max(max_line_length - 1, cls._ASS_HARD_WRAP_MIN_LINE_LENGTH),
-                    max_lines=3,
+                    max_lines=max_lines,
                     usable_width=usable_width,
                     font_size=font_size,
                     outline=outline,
@@ -6717,7 +6815,7 @@ class TaskProcessor:
                 deep_rescue_lines, deep_rescue_fits = cls._find_safe_hard_wrap_lines(
                     normalized,
                     max_line_length=max(max_line_length - 2, cls._ASS_HARD_WRAP_MIN_LINE_LENGTH),
-                    max_lines=4,
+                    max_lines=max_lines,
                     usable_width=usable_width,
                     font_size=font_size,
                     outline=outline,
@@ -6730,7 +6828,12 @@ class TaskProcessor:
 
         override_font_size = None
         if not fits and candidate_lines:
-            override_font_size, override_fits = cls._resolve_safe_override_font_size(
+            (
+                override_font_size,
+                override_outline,
+                override_shadow,
+                override_fits,
+            ) = cls._resolve_safe_override_font_size(
                 candidate_lines,
                 usable_width,
                 font_size,
@@ -6744,7 +6847,12 @@ class TaskProcessor:
         if not fits and candidate_lines:
             wrap_meta['overflow_warning'] = True
 
-        ass_text = cls._compose_ass_dialogue_text(candidate_lines, override_font_size=override_font_size)
+        ass_text = cls._compose_ass_dialogue_text(
+            candidate_lines,
+            override_font_size=override_font_size,
+            override_outline=override_outline,
+            override_shadow=override_shadow,
+        )
         return (ass_text, wrap_meta) if return_meta else ass_text
 
     @classmethod
@@ -6805,6 +6913,7 @@ class TaskProcessor:
         if not cues:
             return []
         processed = engine.apply_text_processing(cues)
+        processed = engine.remove_rollup_duplicates(processed)
         return cls._rebalance_split_cue_durations(processed)
 
     @staticmethod
@@ -7346,7 +7455,7 @@ class TaskProcessor:
     def _embed_subtitle_in_video(self, task_id, video_path, subtitle_path, task_logger, *, bilingual_source_path=None):
         """使用 FFmpeg 烧录字幕，直到完成、失败或用户取消。"""
         # Protect setup, fallback transitions and publication as well as the child.
-        with _ACTIVE_TASKS_LOCK:
+        with _SUBTITLE_BURNS_LOCK:
             _ACTIVE_SUBTITLE_BURNS[task_id] = _ACTIVE_SUBTITLE_BURNS.get(task_id, 0) + 1
         previous_status = TASK_STATES['TRANSLATING_SUBTITLE']
         try:
@@ -8296,7 +8405,7 @@ class TaskProcessor:
             return None
 
         finally:
-            with _ACTIVE_TASKS_LOCK:
+            with _SUBTITLE_BURNS_LOCK:
                 _ACTIVE_SUBTITLE_BURNS[task_id] -= 1
                 if not _ACTIVE_SUBTITLE_BURNS[task_id]:
                     del _ACTIVE_SUBTITLE_BURNS[task_id]
@@ -8491,6 +8600,9 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
             # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
             'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
             'FALLBACK_OPENAI_BASE_URL': self.config.get('FALLBACK_OPENAI_BASE_URL', ''),
@@ -8587,6 +8699,8 @@ class TaskProcessor:
             'OPENAI_BASE_URL': self.config.get('OPENAI_BASE_URL', ''),
             'OPENAI_MODEL_NAME': self.config.get('OPENAI_MODEL_NAME', 'gpt-3.5-turbo'),
             'OPENAI_THINKING_ENABLED': self.config.get('OPENAI_THINKING_ENABLED', False),
+            'OPENAI_REASONING_EFFORT': self.config.get('OPENAI_REASONING_EFFORT', 'auto'),
+            'AI_FAILOVER_TIMEOUT_SECONDS': self.config.get('AI_FAILOVER_TIMEOUT_SECONDS', 8),
             'OPENAI_TIMEOUT_SECONDS': self.config.get('OPENAI_TIMEOUT_SECONDS', 600),
             # 兜底端点：显式透传，确保 get_ai_client 能拿到（统一客户端也会从全局配置补齐）
             'FALLBACK_OPENAI_API_KEY': self.config.get('FALLBACK_OPENAI_API_KEY', ''),
@@ -8758,6 +8872,10 @@ class TaskProcessor:
     
     def _moderate_content(self, task_id, task_logger):
         """内容审核"""
+        if not self.config.get('CONTENT_MODERATION_ENABLED', False):
+            task_logger.info("内容审核已禁用")
+            return
+
         from modules.content_moderator import AlibabaCloudModerator
         
         task = get_task(task_id)
@@ -8810,7 +8928,7 @@ class TaskProcessor:
             'ALIYUN_CONTENT_MODERATION_REGION': self.config.get('ALIYUN_CONTENT_MODERATION_REGION', 'cn-shanghai')
         }
         
-        text_moderation_service = self.config.get('ALIYUN_TEXT_MODERATION_SERVICE', 'comment_detection')
+        text_moderation_service = self.config.get('ALIYUN_TEXT_MODERATION_SERVICE') or 'comment_detection_pro'
         task_logger.info(f"使用阿里云文本审核服务类型: {text_moderation_service}")
 
         moderator = AlibabaCloudModerator(aliyun_config, task_id)
@@ -8833,14 +8951,31 @@ class TaskProcessor:
         else:
             task_logger.info("没有标签需要审核。")
         
-        cover_result = {"pass": True, "details": [{"label": "skipped", "suggestion": "pass", "reason": "封面审核已禁用"}]}
+        cover_result = {"pass": True, "status": "disabled", "details": [{"label": "skipped", "suggestion": "pass", "reason": "封面审核已禁用"}]}
+        if self.config.get('CONTENT_MODERATION_COVER_ENABLED', False):
+            image_service = self.config.get('ALIYUN_IMAGE_MODERATION_SERVICE') or 'baselineCheck'
+            task_logger.info(f"开始视频封面审核，服务类型: {image_service}")
+            try:
+                cover_path = self._recover_cover_path(task_id, task.get('cover_path_local', ''), task_logger)
+                cover_result = moderator.moderate_image(cover_path, service_type=image_service)
+            except Exception as exc:
+                task_logger.error(f"封面审核失败: {exc}")
+                cover_result = {
+                    "pass": False,
+                    "status": "error",
+                    "details": [{"label": "error", "suggestion": "review", "reason": "封面审核失败，请检查封面文件与审核服务"}],
+                }
+            task_logger.info(f"封面审核结果: {cover_result}")
         
         moderation_result = {
             "title": title_result,
             "description": description_result,
             "tags": tags_moderation_result, # 添加标签审核结果
             "cover": cover_result,
-            "overall_pass": title_result.get("pass", True) and description_result.get("pass", True) and tags_moderation_result.get("pass", True) # 整体通过需要标签也通过
+            "overall_pass": (title_result.get("pass", True)
+                             and description_result.get("pass", True)
+                             and tags_moderation_result.get("pass", True)
+                             and cover_result.get("pass", False))
         }
         
         task_logger.info(f"综合审核结果: overall_pass={moderation_result['overall_pass']}")
@@ -8859,6 +8994,11 @@ class TaskProcessor:
                 task_logger.warning("标签未通过审核")
                 for detail in tags_moderation_result.get("details", []):
                     task_logger.warning(f"标签问题: {detail.get('label')} - {detail.get('reason')}")
+
+            if not cover_result.get("pass", False):
+                task_logger.warning("封面未通过审核")
+                for detail in cover_result.get("details", []):
+                    task_logger.warning(f"封面问题: {detail.get('label')} - {detail.get('reason')}")
         
         update_task(
             task_id,
@@ -9374,6 +9514,28 @@ class TaskProcessor:
             if task.get('status') != TASK_STATES['COMPLETED']:
                 update_task(task_id, status=TASK_STATES['COMPLETED'], error_message=None, upload_progress=None)
             return
+
+        cover_check_pending = _needs_cover_moderation(task, self.config)
+        if cover_check_pending:
+            task_logger.info("上传前补充历史任务的封面审核")
+            self._moderate_content(task_id, task_logger)
+            task = get_task(task_id)
+            if not task:
+                return
+
+        cover_check_enabled = (self.config.get('CONTENT_MODERATION_ENABLED', False)
+                               and self.config.get('CONTENT_MODERATION_COVER_ENABLED', False))
+        if cover_check_pending or (cover_check_enabled and not allow_missing_translations):
+            moderation = _safe_json_loads(task.get('moderation_result'), {})
+            cover_result = moderation.get('cover') if isinstance(moderation, dict) else None
+            if (not isinstance(moderation, dict)
+                    or (not allow_missing_translations and moderation.get('overall_pass') is not True)
+                    or not isinstance(cover_result, dict) or cover_result.get('pass') is not True
+                    or _needs_cover_moderation(task, self.config)):
+                task_logger.info("封面审核未完成或内容需要人工处理，暂停上传")
+                update_task(task_id, status=TASK_STATES['AWAITING_REVIEW'],
+                            error_category=CONTENT_MODERATION_ERROR_CATEGORY)
+                return
 
         if upload_target == UPLOAD_TARGET_BOTH:
             task_logger.info("双平台上传将字幕预处理延后到各平台上传阶段执行，确保视频已下载后再处理字幕")
@@ -10132,6 +10294,10 @@ def start_task(task_id, config=None):
         logger.warning(f"任务 {task_id} 状态为 {task['status']}，不能启动")
         return False
     
+    # A stale PENDING read must not erase a concurrent abandon request.
+    if task['status'] == TASK_STATES['FAILED'] and not _is_task_active(task_id):
+        clear_task_cancel(task_id, clear_flag=True)
+
     # 如果没有提供配置，尝试从Flask app获取
     if not config:
         try:
@@ -10229,23 +10395,29 @@ def get_global_task_processor(config=None):
         TaskProcessor: 全局任务处理器实例
     """
     global _global_task_processor
-    
-    if _global_task_processor is None:
-        logger.info("创建全局任务处理器实例")
-        _global_task_processor = TaskProcessor(config)
-    elif config:
-        logger.info("配置已更新，刷新全局任务处理器运行时配置")
-        _global_task_processor.refresh_config(config)
-    
-    return _global_task_processor
+
+    with _GLOBAL_TASK_PROCESSOR_LOCK:
+        if _global_task_processor is None:
+            logger.info("创建全局任务处理器实例")
+            _global_task_processor = TaskProcessor(config)
+        elif config:
+            logger.info("配置已更新，刷新全局任务处理器运行时配置")
+            _global_task_processor.refresh_config(config)
+
+        return _global_task_processor
+
 
 def shutdown_global_task_processor():
     """关闭全局任务处理器"""
     global _global_task_processor
-    if _global_task_processor:
-        _global_task_processor.shutdown()
-        _global_task_processor = None
-        logger.info("全局任务处理器已关闭")
+    with _GLOBAL_TASK_PROCESSOR_LOCK:
+        processor = _global_task_processor
+        if processor:
+            try:
+                processor.shutdown()
+            finally:
+                _global_task_processor = None
+            logger.info("全局任务处理器已关闭")
 
 # 初始化数据库
 init_db() 

@@ -188,7 +188,7 @@ class SubtitleUploadRecoveryTests(SubtitleFailurePolicyTests):
         translator = _make_translator()
         real_open = open
         def fail_output(path, *args, **kwargs):
-            if str(path) == output:
+            if 'w' in (args[0] if args else kwargs.get('mode', 'r')) and Path(path).name.startswith(f'.{Path(output).stem}.'):
                 raise OSError('injected output failure')
             return real_open(path, *args, **kwargs)
         with patch.object(translator.llm_requester, 'translate_batch_strict', return_value=['你好世界']), patch('builtins.open', side_effect=fail_output):
@@ -206,7 +206,8 @@ class SubtitleUploadRecoveryTests(SubtitleFailurePolicyTests):
                         translator = _make_translator(bilingual=bilingual)
                         real_open = open
                         def failing_open(path, *args, **kwargs):
-                            if str(path) != output:
+                            mode = args[0] if args else kwargs.get('mode', 'r')
+                            if 'w' not in mode or not Path(path).name.startswith(f'.{Path(output).stem}.'):
                                 return real_open(path, *args, **kwargs)
                             if fault == 'open':
                                 raise OSError('injected open failure')

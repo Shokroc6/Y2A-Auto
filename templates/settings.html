@@ -313,7 +313,16 @@
                                                             <input type="checkbox" name="CONTENT_MODERATION_ENABLED" {% if config.CONTENT_MODERATION_ENABLED %}checked{% endif %}>
                                                             启用内容审核
                                                         </label>
-                                                        <p class="help-text mb-0">审核标题、描述和封面，建议与阿里云凭证一起完成配置。</p>
+                                                        <p class="help-text mb-0">审核标题、描述和标签；视频封面审核可单独开启。</p>
+                                                    </div>
+                                                </div>
+                                                <div class="settings-field settings-field-switch">
+                                                    <div>
+                                                        <label class="checkbox-label">
+                                                            <input type="checkbox" id="content-moderation-cover-enabled" name="CONTENT_MODERATION_COVER_ENABLED" {% if config.CONTENT_MODERATION_COVER_ENABLED %}checked{% endif %}>
+                                                            启用视频封面审核
+                                                        </label>
+                                                        <p class="help-text mb-0">仅在内容审核开启时生效，默认关闭。封面将上传至阿里云图片审核服务。</p>
                                                     </div>
                                                 </div>
                                                 <div class="mt-3">
@@ -344,6 +353,12 @@
                                                         <div class="form-group mb-0">
                                                             <label for="aliyun-text-service" class="form-label">文本审核服务</label>
                                                             <input type="text" id="aliyun-text-service" name="ALIYUN_TEXT_MODERATION_SERVICE" value="{{ config.ALIYUN_TEXT_MODERATION_SERVICE }}" class="form-control" placeholder="如 comment_detection_pro">
+                                                        </div>
+                                                    </div>
+                                                    <div class="col-md-6">
+                                                        <div class="form-group mb-0">
+                                                            <label for="aliyun-image-service" class="form-label">封面图片审核服务</label>
+                                                            <input type="text" id="aliyun-image-service" name="ALIYUN_IMAGE_MODERATION_SERVICE" value="{{ config.ALIYUN_IMAGE_MODERATION_SERVICE }}" class="form-control" placeholder="默认 baselineCheck">
                                                         </div>
                                                     </div>
                                                     </div>
@@ -843,7 +858,17 @@
                                                             <div class="form-check form-switch">
                                                                 <input class="form-check-input" type="checkbox" id="openai-thinking-enabled" name="OPENAI_THINKING_ENABLED" {% if config.get('OPENAI_THINKING_ENABLED', False) %}checked{% endif %}>
                                                                 <label class="form-check-label" for="openai-thinking-enabled">允许模型使用思考模式</label>
-                                                                <p class="help-text mb-0 mt-2">关闭时优先发送厂商原生开关：DeepSeek Chat 用 <code>thinking</code>、Responses 用 <code>reasoning.effort=none</code>；Qwen Chat/Responses 用 <code>enable_thinking</code>；MiMo Chat 用 <code>thinking</code>、Responses 用 <code>reasoning.effort=none</code>。原生开关被端点拒绝时会依次尝试标准 <code>reasoning_effort=none</code> / <code>reasoning.effort=none</code>，全部失败才移除控制并记录 warning；此时模型可能恢复默认思考行为。通过反向代理访问官方端点时按第三方顺序逐个尝试。OpenAI o 系列 / GPT-5 等推理模型各代支持的 <code>reasoning_effort</code> 取值不同，本开关不会自动改写。</p>
+                                                                <p class="help-text mb-0 mt-2">关闭时优先发送厂商原生禁用参数；端点不支持时会记录兼容降级警告。开启后可使用模型默认或指定思考力度；各模型支持的力度不同，不支持的参数会降级处理。</p>
+                                                            </div>
+                                                        </div>
+                                                        <div class="col-md-6">
+                                                            <div class="form-group">
+                                                                <label for="openai-thinking-enabled-effort" class="form-label">默认模型思考力度</label>
+                                                                <select id="openai-thinking-enabled-effort" name="OPENAI_REASONING_EFFORT" class="form-select">
+                                                                    {% for value, label in [('auto', '模型默认'), ('minimal', '最低'), ('low', '低'), ('medium', '中'), ('high', '高'), ('xhigh', '最高')] %}
+                                                                    <option value="{{ value }}" {% if config.get('OPENAI_REASONING_EFFORT', 'auto') == value %}selected{% endif %}>{{ label }}</option>
+                                                                    {% endfor %}
+                                                                </select>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -879,6 +904,16 @@
                                                             <div class="form-check form-switch">
                                                                 <input class="form-check-input" type="checkbox" id="subtitle-openai-thinking-enabled" name="SUBTITLE_OPENAI_THINKING_ENABLED" {% if config.get('SUBTITLE_OPENAI_THINKING_ENABLED', False) %}checked{% endif %}>
                                                                 <label class="form-check-label" for="subtitle-openai-thinking-enabled">允许字幕模型使用思考模式</label>
+                                                            </div>
+                                                        </div>
+                                                        <div class="col-md-6">
+                                                            <div class="form-group">
+                                                                <label for="subtitle-openai-thinking-enabled-effort" class="form-label">字幕翻译思考力度</label>
+                                                                <select id="subtitle-openai-thinking-enabled-effort" name="SUBTITLE_OPENAI_REASONING_EFFORT" class="form-select">
+                                                                    {% for value, label in [('auto', '模型默认'), ('minimal', '最低'), ('low', '低'), ('medium', '中'), ('high', '高'), ('xhigh', '最高')] %}
+                                                                    <option value="{{ value }}" {% if config.get('SUBTITLE_OPENAI_REASONING_EFFORT', 'auto') == value %}selected{% endif %}>{{ label }}</option>
+                                                                    {% endfor %}
+                                                                </select>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -965,6 +1000,16 @@
                                                                 <label class="form-check-label" for="subtitle-qc-thinking-enabled">质检模型启用思考模式</label>
                                                             </div>
                                                         </div>
+                                                        <div class="col-md-6">
+                                                            <div class="form-group">
+                                                                <label for="subtitle-qc-thinking-enabled-effort" class="form-label">字幕质检思考力度</label>
+                                                                <select id="subtitle-qc-thinking-enabled-effort" name="SUBTITLE_QC_REASONING_EFFORT" class="form-select">
+                                                                    {% for value, label in [('auto', '模型默认'), ('minimal', '最低'), ('low', '低'), ('medium', '中'), ('high', '高'), ('xhigh', '最高')] %}
+                                                                    <option value="{{ value }}" {% if config.get('SUBTITLE_QC_REASONING_EFFORT', 'auto') == value %}selected{% endif %}>{{ label }}</option>
+                                                                    {% endfor %}
+                                                                </select>
+                                                            </div>
+                                                        </div>
                                                         <div class="col-12">
                                                             <p class="help-text mb-0">仅用于字幕质检；地址、密钥、模型名留空时按“字幕质检专用覆盖”→“字幕翻译专用覆盖”→“全局模型”的顺序回退。</p>
                                                         </div>
@@ -1006,6 +1051,16 @@
                                                             <div class="form-check form-switch">
                                                                 <input class="form-check-input" type="checkbox" id="ai-seg-thinking-enabled" name="AI_SEGMENTATION_THINKING_ENABLED" {% if config.get('AI_SEGMENTATION_THINKING_ENABLED', False) %}checked{% endif %}>
                                                                 <label class="form-check-label" for="ai-seg-thinking-enabled">智能分段模型启用思考模式</label>
+                                                            </div>
+                                                        </div>
+                                                        <div class="col-md-6">
+                                                            <div class="form-group">
+                                                                <label for="ai-seg-thinking-enabled-effort" class="form-label">智能分段思考力度</label>
+                                                                <select id="ai-seg-thinking-enabled-effort" name="AI_SEGMENTATION_REASONING_EFFORT" class="form-select">
+                                                                    {% for value, label in [('auto', '模型默认'), ('minimal', '最低'), ('low', '低'), ('medium', '中'), ('high', '高'), ('xhigh', '最高')] %}
+                                                                    <option value="{{ value }}" {% if config.get('AI_SEGMENTATION_REASONING_EFFORT', 'auto') == value %}selected{% endif %}>{{ label }}</option>
+                                                                    {% endfor %}
+                                                                </select>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -2359,13 +2414,13 @@
                                                 </label>
                                                 <div class="form-group mb-3">
                                                     <label for="notify-serverchan-sendkey" class="form-label">SendKey</label>
-                                                    <input type="password" id="notify-serverchan-sendkey" name="NOTIFY_SERVERCHAN_SENDKEY" value="{{ config.get('NOTIFY_SERVERCHAN_SENDKEY', '') }}" class="form-control" autocomplete="off" placeholder="SCTxxxxxxxxxxxxxxxx">
+                                                    <input type="password" id="notify-serverchan-sendkey" name="NOTIFY_SERVERCHAN_SENDKEY" value="{{ config.get('NOTIFY_SERVERCHAN_SENDKEY', '') }}" class="form-control" autocomplete="off" placeholder="SCT... / sctp... / scx-...">
                                                 </div>
                                                 <div class="settings-inline-actions">
                                                     <button type="button" class="btn btn-outline-primary notify-test-btn" data-channel="serverchan">
                                                         <i class="bi bi-send"></i> 发送测试消息
                                                     </button>
-                                                    <span class="help-text">将以标题 + Markdown 正文的形式发送。</span>
+                                                    <span class="help-text">支持 Server酱 Turbo（SCT）、Server酱³（sctp）及 Server酱 Max（scx-），将以标题 + Markdown 正文的形式发送。</span>
                                                 </div>
                                             </div>
                                         </article>

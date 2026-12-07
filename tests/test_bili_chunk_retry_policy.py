@@ -168,7 +168,7 @@ class RetryTests(unittest.TestCase):
         env={'threading':threading,'_TASK_CANCEL_LOCK':threading.Lock(),'_TASK_CANCEL_FLAGS':{},'time':time,
              'logger':types.SimpleNamespace(warning=lambda *a:None,info=lambda *a:None,error=lambda *a:None),
              'PROCESSING_STATES':['uploading'],'_is_task_active':lambda tid:True,
-             '_ACTIVE_TASKS_LOCK':threading.Lock(),'_ACTIVE_SUBTITLE_BURNS':{}}
+             '_SUBTITLE_BURNS_LOCK':threading.Lock(),'_ACTIVE_SUBTITLE_BURNS':{}}
         class Connection:
             def execute(self,*a):return self
             def fetchall(self):return [('fixture','uploading','2000-01-01')]
