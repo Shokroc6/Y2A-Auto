@@ -604,14 +604,6 @@ class CpuCodecRetryTests(unittest.TestCase):
                 f'cpu_codec={codec!r}',
             )
 
-    def test_timeout_drops_same_encoder_stage_but_keeps_cpu_x264(self):
-        """超时后仍要保留 x265 -> x264 这一级（否则长视频只剩一次机会）。"""
-        stages = TaskProcessor._resolve_embed_retry_stages(
-            'nvidia', True, False, hw_option_error=False, cpu_codec='x265')
-        self.assertEqual(
-            TaskProcessor._drop_same_encoder_stage_after_timeout(stages),
-            ['cpu', 'cpu_x264'])
-
     def test_missing_libx265_is_a_recognized_error(self):
         """该错误文本必须被登记：它决定失败归因与 ``hw_error_detected`` 的取值。
 
@@ -636,91 +628,6 @@ class CpuCodecRetryTests(unittest.TestCase):
         self.assertFalse(
             TaskProcessor._is_known_hw_encoder_error('Unknown encoder "libvpx"')
         )
-
-
-class EmbedTimeoutTests(unittest.TestCase):
-    """烧录超时估算：x265 路径必须按实测的慢速比例放大预算。
-
-    实测（N-123313，1080p30 20s，带 subtitles 滤镜的真实烧录）：
-    veryfast 下 libx264 1.70s、libx265 8.44s，约 5 倍。若沿用 x264 的预算，
-    长视频会在编码中途被强杀，而 CPU 路径被超时杀掉时连 x265->x264 这一级
-    也来不及走。
-    """
-
-    def test_x264_budget_matches_history(self):
-        # 与重构前的 _estimate_embed_timeout 逐值一致，确认没有回归
-        cases = {
-            None: 3600,      # 无时长信息
-            0: 3600,         # 0 按「无时长」处理
-            100: 1800,       # 300 -> 下限 1800
-            600: 1800,       # 600*3 = 1800，正好压在下限
-            1200: 3600,      # 1200*3 = 3600
-            1800: 3600,      # 边界：>=1800 起改用 *2
-            7200: 10800,     # 7200*2 = 14400 -> 上限 10800
-        }
-        for duration, expected in cases.items():
-            self.assertEqual(
-                TaskProcessor._estimate_embed_timeout(duration), expected,
-                f'duration={duration!r}',
-            )
-
-    def test_default_cpu_codec_is_the_x264_budget(self):
-        for duration in (None, 0, 600, 1800, 7200):
-            self.assertEqual(
-                TaskProcessor._estimate_embed_timeout(duration),
-                TaskProcessor._estimate_embed_timeout(duration, 'x264'),
-                f'duration={duration!r}',
-            )
-
-    def test_x265_budget_is_larger(self):
-        for duration in (600, 1800, 3600):
-            self.assertGreater(
-                TaskProcessor._estimate_embed_timeout(duration, 'x265'),
-                TaskProcessor._estimate_embed_timeout(duration, 'x264'),
-                f'duration={duration!r}',
-            )
-
-    def test_x265_budget_scales_by_the_measured_factor(self):
-        factor = tm.EMBED_TIMEOUT_X265_FACTOR
-        self.assertGreaterEqual(factor, 5.0, '实测慢约 5 倍，系数不应低于 5')
-        for duration in (600, 1800):
-            self.assertEqual(
-                TaskProcessor._estimate_embed_timeout(duration, 'x265'),
-                int(duration * 3 * factor) if duration < 1800
-                else int(duration * 2 * factor),
-                f'duration={duration!r}',
-            )
-
-    def test_x265_budget_has_its_own_ceiling(self):
-        """长视频的 x265 预算必须能超过 x264 的 3 小时上限，否则必然被强杀。"""
-        self.assertGreater(
-            tm.EMBED_TIMEOUT_MAX_SECONDS_X265, tm.EMBED_TIMEOUT_MAX_SECONDS
-        )
-        self.assertEqual(
-            TaskProcessor._estimate_embed_timeout(10 ** 6, 'x265'),
-            tm.EMBED_TIMEOUT_MAX_SECONDS_X265,
-        )
-
-    def test_x264_ceiling_is_unchanged(self):
-        self.assertEqual(
-            TaskProcessor._estimate_embed_timeout(10 ** 6), 10800
-        )
-
-    def test_invalid_cpu_codec_uses_the_x264_budget(self):
-        for bad in (None, '', 'libx265', 'hevc', 265, True):
-            self.assertEqual(
-                TaskProcessor._estimate_embed_timeout(7200, bad), 10800,
-                f'cpu_codec={bad!r}',
-            )
-
-    def test_budget_never_drops_below_the_floor(self):
-        for codec in ('x264', 'x265'):
-            for duration in (1, 10, 60, 300):
-                self.assertGreaterEqual(
-                    TaskProcessor._estimate_embed_timeout(duration, codec),
-                    tm.EMBED_TIMEOUT_MIN_SECONDS,
-                    f'{codec}/{duration}',
-                )
 
 
 class AssSourceAppearanceTests(unittest.TestCase):
@@ -783,11 +690,6 @@ class EmbedRetryWiringTests(unittest.TestCase):
     「共享 dict 被就地改写」「预算只在重试阶段计」这两类缺陷不可能被发现。
     这里对调用点自身的不变量做静态守卫（真正的转码路径无法在无 GPU 环境下跑）。
 
-    本类只保留**语义化**的守卫，并统一在「压平空白」后的源码上比对：
-    早期版本直接 `assertIn` 多行字面量（含缩进）与完整预算公式，一次等价重构就会
-    误报 —— 子 PR #145 把总预算改成「首轮 + 各级预算」后正是如此。预算公式本身由
-    ``EmbedTimeoutTests`` / ``EmbedStageBudgetTests`` 的行为用例守护，不需要在
-    调用点重抄一遍。
     """
 
     @classmethod
@@ -799,73 +701,17 @@ class EmbedRetryWiringTests(unittest.TestCase):
             cls.source = handle.read()
         cls.normalized = ' '.join(cls.source.split())
 
-    def _first_execute_embed_call(self) -> int:
-        """返回**调用处** `_execute_embed(` 的位置（跳过它自己的 def）。"""
-        positions = [
-            match.start()
-            for match in re.finditer(r'_execute_embed\(', self.normalized)
-            if not self.normalized[:match.start()].rstrip().endswith('def')
-        ]
-        self.assertTrue(positions, '找不到 _execute_embed 的调用点')
-        return positions[0]
-
-    def _position_of(self, pattern: str, *, description: str) -> int:
-        """在压平空白后的源码里定位一段写法。
-
-        用 ``re.search`` 而不是 ``str.index``：定位失败时应当给出**可读的断言失败**
-        （说明缺了哪段写法），而不是抛 ``ValueError: substring not found`` —— 后者
-        在等价重构（例如把赋值写成跨行表达式）下会变成一条与断言意图无关的报错。
-        """
-        match = re.search(pattern, self.normalized)
-        if not match:
-            self.fail(f'在源码里找不到{description}（pattern={pattern!r}）')
-        return match.start()
-
     def test_boost_override_does_not_mutate_shared_settings(self):
         self.assertNotIn(
             "encoder_settings['hw_quality_boost'] =", self.source,
             '降级重试仍就地改写共享的 encoder_settings（CPU 回退会丢掉增强）')
         self.assertIn('hw_quality_boost=boost_enabled', self.normalized)
 
-    def test_budget_starts_before_the_first_attempt(self):
-        """超时预算必须在首次尝试**之前**建立，否则首轮耗时不计入预算。"""
-        first_attempt = self._first_execute_embed_call()
-        started = self._position_of(
-            r'embed_started_at\s*=\s*time\.monotonic\(\)',
-            description='超时预算起点 `embed_started_at = time.monotonic()`')
-        self.assertLess(
-            started, first_attempt,
-            '超时预算必须在首次尝试之前建立，否则首轮耗时不计入预算')
-        first_budget = self._position_of(
-            r'first_stage_budget\s*=', description='首轮预算 `first_stage_budget = `')
-        self.assertLess(first_budget, first_attempt)
-        # 每一级的预算按该级真实编码器估算（x265 阶段要拿到 5 倍系数），
-        # 具体公式由 EmbedTimeoutTests / EmbedStageBudgetTests 的行为用例守护。
-        self.assertIn('_embed_stage_budget', self.normalized)
-
-    def test_timeout_is_tracked_and_skips_same_encoder_retry(self):
-        self.assertIn('stage_timed_out', self.normalized)
-        self.assertIn('first_timed_out = _execute_embed', self.normalized)
-        self.assertIn('_drop_same_encoder_stage_after_timeout', self.normalized)
-
-
-class TimeoutRetryPolicyTests(unittest.TestCase):
-    """M-3：超时后的降级策略与失败归因（纯函数，可独立验证）。"""
-
-    def test_timeout_drops_same_encoder_retry(self):
-        self.assertEqual(
-            TaskProcessor._drop_same_encoder_stage_after_timeout(['hw_no_boost', 'cpu']),
-            ['cpu'])
-        self.assertEqual(
-            TaskProcessor._drop_same_encoder_stage_after_timeout(['cpu']), ['cpu'])
-        self.assertEqual(TaskProcessor._drop_same_encoder_stage_after_timeout(None), [])
-        self.assertEqual(TaskProcessor._drop_same_encoder_stage_after_timeout([]), [])
+class HardwareFailurePolicyTests(unittest.TestCase):
+    """真实 FFmpeg 硬件错误的失败归因。"""
 
     def test_failure_kinds_are_distinguished(self):
         describe = TaskProcessor._describe_hw_failure
-        self.assertEqual(
-            describe('nvidia', timed_out=True, hw_option_error=True, boost_enabled=True),
-            'timeout')
         self.assertEqual(
             describe('nvidia', hw_option_error=True, boost_enabled=True), 'option_error')
         # 质量增强本来就没开时，「先关增强重试」是空动作，必须走另一条文案
@@ -875,34 +721,6 @@ class TimeoutRetryPolicyTests(unittest.TestCase):
         self.assertEqual(
             describe('nvidia', hw_error_detected=True, boost_enabled=True), 'device_error')
         self.assertEqual(describe('nvidia', boost_enabled=True), 'unknown')
-
-
-class EmbedStageBudgetTests(unittest.TestCase):
-    """M2：CPU 回退阶段必须拿到**该阶段编码器**的预算。
-
-    README 承诺「超时预算会按同一倍数放大」，而硬编回退路径此前一律沿用基于
-    x264 算出的 timeout：20 分钟视频的 x265 阶段只拿到 3600s（需要约 18000s），
-    长视频会在编码中途被强杀，连 x265 -> x264 那一级都轮不到。
-    """
-
-    def test_cpu_x265_stage_gets_the_scaled_budget(self):
-        budget = TaskProcessor._embed_stage_budget(1200, 'x265', 'cpu', 3600)
-        self.assertEqual(budget, TaskProcessor._estimate_embed_timeout(1200, 'x265'))
-        self.assertGreater(budget, 3600)
-
-    def test_cpu_x264_stage_uses_the_x264_budget(self):
-        self.assertEqual(
-            TaskProcessor._embed_stage_budget(1200, 'x265', 'cpu_x264', 18000),
-            TaskProcessor._estimate_embed_timeout(1200, 'x264'))
-
-    def test_hw_no_boost_stage_keeps_the_first_budget(self):
-        self.assertEqual(
-            TaskProcessor._embed_stage_budget(1200, 'x265', 'hw_no_boost', 3600), 3600)
-
-    def test_every_stage_budget_has_a_floor(self):
-        for stage in ('cpu', 'cpu_x264', 'hw_no_boost'):
-            self.assertGreaterEqual(
-                TaskProcessor._embed_stage_budget(1, 'x264', stage, 0), 300.0, stage)
 
 
 class AudioParamsTests(unittest.TestCase):

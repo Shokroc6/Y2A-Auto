@@ -108,33 +108,6 @@ DB_WRITE_RETRY_SLEEP_SECONDS = 0.2
 METADATA_TRANSLATION_ERROR_CATEGORY = 'metadata_translation_failed'
 CONTENT_MODERATION_ERROR_CATEGORY = 'content_moderation_failed'
 
-# 字幕烧录超时估算参数（见 TaskManager._estimate_embed_timeout）。
-EMBED_TIMEOUT_MIN_SECONDS = 1800
-EMBED_TIMEOUT_MAX_SECONDS = 10800
-# libx265 的编码耗时实测约为同 preset 下 libx264 的 5 倍（仓库自带 FFmpeg
-# N-123313，带 subtitles 滤镜的真实烧录，1080p30 20s：veryfast 1.70s -> 8.44s）。
-# 若沿用 x264 的估算，长视频会被超时强杀；而 CPU 路径失败后只剩「x265 -> x264」
-# 一级降级，被超时杀掉时连这一级也救不回成片，只能整任务失败。故按实测倍数放大。
-EMBED_TIMEOUT_X265_FACTOR = 5.0
-EMBED_TIMEOUT_MAX_SECONDS_X265 = 28800
-EMBED_TIMEOUT_MAX_SECONDS_X264_HIGH_LOAD = 43200
-EMBED_X264_IDLE_SECONDS = 20 * 60
-
-
-class _EmbedFrameDeadline:
-    """Idle deadline for one built-in libx264 process."""
-
-    def __init__(self, started_at):
-        self.deadline = started_at + EMBED_X264_IDLE_SECONDS
-        self._frame = 0
-
-    def observe(self, frame, received_at):
-        if frame <= self._frame or received_at >= self.deadline:
-            return
-        self._frame = frame
-        self.deadline = received_at + EMBED_X264_IDLE_SECONDS
-
-
 def _convert_vtt_text_to_srt_text(vtt_content: str) -> str:
     """将普通/YouTube 自动字幕 VTT 文本稳健转换为 SRT 文本。"""
     import re
@@ -308,8 +281,8 @@ _TASK_CANCEL_FLAGS = {}
 _TASK_CANCEL_LOCK = threading.Lock()
 _ACTIVE_TASK_IDS = set()
 _ACTIVE_TASKS_LOCK = threading.Lock()
-# Only live FFmpeg children, not task admission or ownership.
-_WATCHED_X264_PROCESSES = {}
+# Count in-flight burns through fallback and output handoff, separately from task admission.
+_ACTIVE_SUBTITLE_BURNS = {}
 _TASK_SCHEDULING_LOCK = threading.RLock()
 
 
@@ -2430,12 +2403,9 @@ def reset_stuck_tasks(skip_active=False, cancel_active=False):
                 old_status = task[1]
                 updated_at = task[2]
 
-                # The row may have been selected before FFmpeg entered encoding.
                 with _ACTIVE_TASKS_LOCK:
-                    running_x264 = any(proc.poll() is None for proc in
-                                       _WATCHED_X264_PROCESSES.get(task_id, ()))
-                if running_x264:
-                    continue  # This child has its own no-new-frame deadline.
+                    if task_id in _ACTIVE_SUBTITLE_BURNS:
+                        continue
 
                 if skip_active and _is_task_active(task_id):
                     # UPOS PUT has its own finite recovery deadline. A stale DB
@@ -4982,54 +4952,6 @@ class TaskProcessor:
         return build_audio_params(audio_info)
 
     @staticmethod
-    def _estimate_embed_timeout(video_duration, cpu_codec=None,
-                                video_width=None, video_height=None, video_fps=None):
-        """按片长估算 FFmpeg 超时；仅已识别的 CPU 阶段按画面负载加预算。
-
-        缺少有效宽高/帧率时沿用历史时长估算。硬件阶段传入 None，回退到 CPU
-        时由 _embed_stage_budget 传入该阶段的软编码器。x265 保留原估算倍数。
-        """
-        if video_duration:
-            rate = 3 if video_duration < 1800 else 2
-            estimated_time = video_duration * rate
-        else:
-            estimated_time = 3600
-
-        load = 0.0
-        if cpu_codec in ('x264', 'x265'):
-            from fractions import Fraction
-            from math import isfinite
-
-            try:
-                width, height = float(video_width), float(video_height)
-                fps = float(Fraction(str(video_fps)))
-                if all(isfinite(value) and value > 0 for value in (width, height, fps)):
-                    pixels = width * height
-                    hd_pixels, uhd_pixels = 1920 * 1080, 3840 * 2160
-                    # Keep a per-frame term even at low FPS. The throughput
-                    # anchor retains the old 12x budget starting at UHD 59 FPS.
-                    frame_load = max(0.0, (pixels - hd_pixels) / (uhd_pixels - hd_pixels))
-                    hd_rate = hd_pixels * 60
-                    rate_load = max(0.0, (pixels * fps - hd_rate) / (uhd_pixels * 59 - hd_rate))
-                    load = min(10.0, 4 * frame_load + 6 * rate_load)
-            except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-                pass
-
-        if load:
-            # Keep the legacy estimate as a floor; increase the cap gradually.
-            estimated_time = (max(estimated_time, video_duration * (2 + load))
-                              if video_duration else 3600 * (1 + 11 * load / 10))
-        ceiling = EMBED_TIMEOUT_MAX_SECONDS
-        high_ceiling = EMBED_TIMEOUT_MAX_SECONDS_X264_HIGH_LOAD
-        if normalize_cpu_codec(cpu_codec) == 'x265':
-            estimated_time *= EMBED_TIMEOUT_X265_FACTOR
-            ceiling = EMBED_TIMEOUT_MAX_SECONDS_X265
-            high_ceiling *= EMBED_TIMEOUT_X265_FACTOR
-        ceiling += (high_ceiling - ceiling) * (load / 10)
-
-        return int(max(EMBED_TIMEOUT_MIN_SECONDS, min(estimated_time, ceiling)))
-
-    @staticmethod
     def _build_embed_ffmpeg_cmd(
         ffmpeg_bin,
         input_video,
@@ -5133,53 +5055,17 @@ class TaskProcessor:
             stages.append('cpu_x264')
         return stages
 
-    @classmethod
-    def _embed_stage_budget(cls, video_duration, cpu_codec, stage, first_stage_budget,
-                           video_width=None, video_height=None, video_fps=None):
-        """某个降级阶段按其**实际编码器**估算的预算（秒）。
-
-        硬编回退到 CPU 时，如果这一级要跑 libx265，就必须拿到 x265 的预算（实测慢
-        约 5 倍），否则长视频会在编码中途被强杀，连 x265 -> x264 那一级都轮不到
-        （M2 的另一半：README 承诺「超时预算会按同一倍数放大」，而该路径此前沿用
-        x264 预算）。``cpu_x264`` 阶段反而更快，用 x264 预算即可。
-        """
-        if stage == 'cpu':
-            codec = cpu_codec
-        elif stage == 'cpu_x264':
-            codec = 'x264'
-        else:
-            # 同编码器关增强重试：沿用首轮预算（调用点已自带 300s 下限，这里再兜一次
-            # 让本函数的返回值恒有下限，便于独立校验）。
-            return max(300.0, float(first_stage_budget))
-        return max(300.0, float(cls._estimate_embed_timeout(
-            video_duration, codec, video_width, video_height, video_fps)))
-
     @staticmethod
-    def _drop_same_encoder_stage_after_timeout(retry_stages):
-        """超时失败后剔除「关增强、同编码器重试」这一级。
-
-        超时的含义是「这份活在这个编码器上跑不完」，同编码器关增强重试对长视频
-        通常只是把整片时间再花一次（最现实的失败类型反而拿到最差的降级策略）。
-        因此超时只保留「换编码器」的那几级（CPU / cpu_x264）。
-        """
-        try:
-            return [str(stage) for stage in (retry_stages or []) if str(stage) != 'hw_no_boost']
-        except Exception:
-            return []
-
-    @staticmethod
-    def _describe_hw_failure(actual_encoder, *, timed_out=False, hw_option_error=False,
+    def _describe_hw_failure(actual_encoder, *, hw_option_error=False,
                              hw_error_detected=False, boost_enabled=True, returncode=None):
         """硬编失败的降级归因，供日志与排查使用（纯函数）。
 
-        返回值是稳定的语义键：``timeout`` / ``option_error`` /
+        返回值是稳定的语义键：``option_error`` /
         ``option_error_no_boost`` / ``device_error`` / ``unknown``。
 
         ``option_error_no_boost`` 存在的意义：质量增强本来就没开时，
         「先关闭质量增强后用同一编码器重试」是空动作，照搬那句话会把人带偏。
         """
-        if timed_out:
-            return 'timeout'
         if hw_option_error:
             return 'option_error' if boost_enabled else 'option_error_no_boost'
         if hw_error_detected:
@@ -7458,12 +7344,15 @@ class TaskProcessor:
             return False
 
     def _embed_subtitle_in_video(self, task_id, video_path, subtitle_path, task_logger, *, bilingual_source_path=None):
-        """使用FFmpeg将字幕嵌入视频（修复版本 - 添加超时机制）"""
-        # 保存当前状态，稍后恢复
-        task_before_encoding = get_task(task_id)
-        previous_status = task_before_encoding['status'] if task_before_encoding else TASK_STATES['TRANSLATING_SUBTITLE']
-        
+        """使用 FFmpeg 烧录字幕，直到完成、失败或用户取消。"""
+        # Protect setup, fallback transitions and publication as well as the child.
+        with _ACTIVE_TASKS_LOCK:
+            _ACTIVE_SUBTITLE_BURNS[task_id] = _ACTIVE_SUBTITLE_BURNS.get(task_id, 0) + 1
+        previous_status = TASK_STATES['TRANSLATING_SUBTITLE']
         try:
+            task_before_encoding = get_task(task_id)
+            if task_before_encoding:
+                previous_status = task_before_encoding['status']
             # subprocess imported at module level
             import os
             import tempfile
@@ -8127,29 +8016,20 @@ class TaskProcessor:
                 task_logger.debug(f"FFmpeg命令: {' '.join(cmd)}")
                 task_logger.debug(f"临时目录: {temp_dir}")
                 
-                # 设置超时时间（根据视频时长估算）
-                timeout = self._estimate_embed_timeout(
-                    video_duration, cpu_codec if actual_encoder == 'cpu' else None,
-                    input_width, input_height, stream_info.get('fps')
-                )
-                first_watch_frames = not custom_video_params and actual_encoder == 'cpu' and cpu_codec == 'x264'
-                if not first_watch_frames:
-                    task_logger.debug(f"设置处理超时时间: {timeout//60} 分钟")
-
                 # 执行 FFmpeg 命令并实时获取进度。
                 # 抽成可复用函数：硬件编码失败时需要按「硬编关增强 → CPU」分级重试，
-                # 每次都走同一套进度解析与超时/取消处理，避免逻辑分叉。
-                def _execute_embed(embed_cmd, run_timeout, stage_label='', *, watch_frames=False):
+                # 所有编码器共用进度解析与手动取消。
+                def _execute_embed(embed_cmd, stage_label=''):
                     from collections import deque
 
                     progress_lock = threading.Lock()
                     stage_suffix = f"[{stage_label}] " if stage_label else ''
 
-                    # 复用同一监督循环；内置 x264 的 SQLite 写入不能阻塞它。
+                    # SQLite 进度写入不能阻塞手动取消。
                     stage_output_queue = queue.Queue()
                     stage_error_messages = deque(maxlen=50)
-                    progress_writes = queue.Queue(maxsize=1) if watch_frames else None
-                    stop_writes = threading.Event() if watch_frames else None
+                    progress_writes = queue.Queue(maxsize=1)
+                    stop_writes = threading.Event()
 
                     def write_progress():
                         while not stop_writes.is_set():
@@ -8168,14 +8048,6 @@ class TaskProcessor:
                             for raw_line in stream:
                                 line = raw_line.strip()
                                 if is_stdout:
-                                    # FFmpeg flushes -progress to stdout. Only the video frame
-                                    # counter grants time (out_time_us can advance from audio alone).
-                                    # Observe on receipt, not when the UI/DB drains its queue.
-                                    if watch_frames and line.startswith('frame='):
-                                        frame = line[6:].strip()
-                                        if frame.isascii() and frame.isdecimal() and len(frame) <= 12:
-                                            with progress_lock:
-                                                frame_deadline.observe(int(frame), time.monotonic())
                                     if line.startswith('out_time_us='):
                                         stage_output_queue.put(line)
                                 elif line:
@@ -8184,11 +8056,6 @@ class TaskProcessor:
                         except (OSError, ValueError):
                             pass
 
-                    if watch_frames:
-                        task_logger.debug("内置 libx264 烧录：无总时限，连续 20 分钟无新视频帧才超时")
-                    stage_started_at = time.monotonic()
-                    frame_deadline = _EmbedFrameDeadline(stage_started_at) if watch_frames else None
-                    fixed_deadline = None if watch_frames else stage_started_at + run_timeout
                     proc = subprocess.Popen(
                         embed_cmd,
                         stdout=subprocess.PIPE,
@@ -8198,22 +8065,16 @@ class TaskProcessor:
                         encoding='utf-8',
                         errors='replace'  # 遇到无法解码的字符时用?替换
                     )
-                    if watch_frames:
-                        with _ACTIVE_TASKS_LOCK:
-                            _WATCHED_X264_PROCESSES.setdefault(task_id, set()).add(proc)
-
                     output_thread = threading.Thread(target=read_stream, args=(proc.stdout, True), daemon=True)
                     error_thread = threading.Thread(target=read_stream, args=(proc.stderr, False), daemon=True)
-                    writer = threading.Thread(target=write_progress, daemon=True) if watch_frames else None
+                    writer = threading.Thread(target=write_progress, daemon=True)
                     stage_last_time = 0
                     last_progress_text = None
-                    last_progress_queued_at = stage_started_at
-                    stage_timed_out = False
+                    last_progress_queued_at = time.monotonic()
                     try:
                         for reader in (output_thread, error_thread):
                             reader.start()
-                        if writer is not None:
-                            writer.start()
+                        writer.start()
                         while True:
                             if is_task_cancelled(task_id):
                                 task_logger.info(f"{stage_suffix}检测到任务取消请求，终止FFmpeg转码")
@@ -8221,15 +8082,8 @@ class TaskProcessor:
                             if proc.poll() is not None:
                                 break
 
-                            with progress_lock:
-                                now = time.monotonic()
-                                deadline = frame_deadline.deadline if watch_frames else fixed_deadline
-                            if now >= deadline:
-                                stage_timed_out = True
-                                break
-
                             try:
-                                line = stage_output_queue.get(timeout=min(1, deadline - now))
+                                line = stage_output_queue.get(timeout=0.25)
                             except queue.Empty:
                                 continue
                             try:
@@ -8238,11 +8092,8 @@ class TaskProcessor:
                                 continue
                             if video_duration and current_time > stage_last_time:
                                 progress = f"{min(current_time / video_duration * 100, 100):.1f}%"
-                                if not watch_frames:
-                                    update_task(task_id, upload_progress=progress, silent=True)
-                                # Advancing media can round to the same percentage for a long time.
-                                # Keep updated_at fresh even after the child exits and the reaper sees it.
-                                elif progress != last_progress_text or now - last_progress_queued_at >= 60:
+                                now = time.monotonic()
+                                if progress != last_progress_text or now - last_progress_queued_at >= 60:
                                     try:
                                         progress_writes.put_nowait(progress)
                                         last_progress_text = progress
@@ -8251,16 +8102,9 @@ class TaskProcessor:
                                         pass  # UI progress is best-effort while SQLite is busy.
                                 stage_last_time = current_time
                     finally:
-                        if watch_frames:
-                            stop_writes.set()
+                        stop_writes.set()
                         try:
                             if proc.poll() is None:
-                                if stage_timed_out:
-                                    reason = ('连续 20 分钟无新视频帧' if watch_frames else
-                                              f'初始预算 {run_timeout:g} 秒')
-                                    task_logger.error(
-                                        f"{stage_suffix}FFmpeg处理超时，强制终止（{reason}）"
-                                    )
                                 proc.terminate()
                                 try:
                                     proc.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
@@ -8268,16 +8112,7 @@ class TaskProcessor:
                                     proc.kill()
                                     # Don't start a fallback while this FFmpeg still owns the output.
                                     proc.wait(timeout=PROCESS_TERMINATE_WAIT_SECONDS)
-                            else:
-                                # No signal was needed; don't discard a natural exit at the boundary.
-                                stage_timed_out = False
                         finally:
-                            if watch_frames:
-                                with _ACTIVE_TASKS_LOCK:
-                                    running = _WATCHED_X264_PROCESSES[task_id]
-                                    running.discard(proc)
-                                    if not running:
-                                        del _WATCHED_X264_PROCESSES[task_id]
                             # Keep trailing diagnostics for the existing fallback classification.
                             for reader in (output_thread, error_thread):
                                 if reader.ident is not None:
@@ -8286,27 +8121,16 @@ class TaskProcessor:
                                 if not reader.is_alive():
                                     stream.close()
                             # FFmpeg has already exited; finish any in-flight write before clearing progress.
-                            if writer is not None and writer.ident is not None:
+                            if writer.ident is not None:
                                 writer.join()
 
-                    if watch_frames:
-                        _raise_if_cancelled(task_id, task_logger)
+                    _raise_if_cancelled(task_id, task_logger)
                     with progress_lock:
                         error_text = '\n'.join(stage_error_messages)
-                    return proc.returncode, error_text, os.path.exists(simple_output), stage_timed_out
+                    return proc.returncode, error_text, os.path.exists(simple_output)
 
-                # 超时预算必须从**首次尝试之前**开始计：此前 deadline 在首轮返回
-                # 之后才建立，首轮已消耗的时间没有从预算里扣掉。
-                embed_started_at = time.monotonic()
-                first_stage_budget = max(300.0, float(timeout))
-                # Watch only built-in libx264. Custom FFmpeg arguments can
-                # replace the encoder/output/progress protocol; leave their limits alone.
-                builtin_params = not custom_video_params
-                process_returncode, error_output_full, output_ready, first_timed_out = _execute_embed(
-                    cmd, first_stage_budget, watch_frames=first_watch_frames,
-                )
-
-                if not first_timed_out and process_returncode == 0 and output_ready:
+                process_returncode, error_output_full, output_ready = _execute_embed(cmd)
+                if process_returncode == 0 and output_ready:
                     # 成功：优先原子替换，避免重复复制大文件
                     self._finalize_embedded_video_output(simple_output, embedded_video_path)
                     _log_output_media_summary(embedded_video_path)
@@ -8350,17 +8174,12 @@ class TaskProcessor:
                 if actual_encoder in ('nvidia', 'intel', 'amd'):
                     failure_kind = self._describe_hw_failure(
                         actual_encoder,
-                        timed_out=first_timed_out,
                         hw_option_error=hw_option_error,
                         hw_error_detected=hw_error_detected,
                         boost_enabled=boost_enabled,
                         returncode=process_returncode,
                     )
-                    if failure_kind == 'timeout':
-                        task_logger.warning(
-                            f"硬件编码器 {actual_encoder} 处理超时，跳过关增强重试直接回退 CPU 编码"
-                        )
-                    elif failure_kind == 'option_error':
+                    if failure_kind == 'option_error':
                         task_logger.warning(
                             f"硬件编码器 {actual_encoder} 不接受某个选项，"
                             f"先关闭质量增强后用同一编码器重试"
@@ -8389,57 +8208,10 @@ class TaskProcessor:
                     hw_option_error,
                     cpu_codec,
                 )
-                if first_timed_out:
-                    retry_stages = self._drop_same_encoder_stage_after_timeout(retry_stages)
-
-                # 保留原累计预算供有限时的阶段使用；末尾的内置 libx264 不受它约束。
-                def _stage_budget(stage):
-                    return self._embed_stage_budget(
-                        video_duration, cpu_codec, stage, first_stage_budget,
-                        input_width, input_height, stream_info.get('fps')
-                    )
-
-                overall_deadline = embed_started_at + first_stage_budget + sum(
-                    _stage_budget(stage) for stage in retry_stages
-                )
-
-                def _watch_retry_frames(stage):
-                    return builtin_params and (
-                        stage == 'cpu_x264' or (stage == 'cpu' and cpu_codec == 'x264')
-                    )
-
-                watched_fallback = any(_watch_retry_frames(stage) for stage in retry_stages)
-                if retry_stages:
-                    task_logger.info(
-                        "降级重试时限：首轮 %d 分钟；%s；%s",
-                        int(first_stage_budget // 60),
-                        ' + '.join(
-                            f'{stage} 连续 20 分钟无新视频帧' if _watch_retry_frames(stage)
-                            else f'{stage} {int(_stage_budget(stage) // 60)} 分钟'
-                            for stage in retry_stages
-                        ),
-                        '内置 libx264 不受累计预算限制' if watched_fallback else
-                        f'最坏总时长约 {int((overall_deadline - embed_started_at) // 60)} 分钟',
-                    )
-
                 for stage in retry_stages:
                     if is_task_cancelled(task_id):
                         task_logger.info("检测到任务取消请求，跳过FFmpeg回退方案")
                         raise TaskCancelledError("任务已取消")
-
-                    watch_frames = _watch_retry_frames(stage)
-                    remaining_s = overall_deadline - time.monotonic()
-                    if not watch_frames and remaining_s <= 0:
-                        if not watched_fallback:
-                            task_logger.warning(
-                                "回退总超时预算已耗尽，跳过剩余降级阶段: %s",
-                                '/'.join(retry_stages[retry_stages.index(stage):]),
-                            )
-                            break
-                        task_logger.warning(
-                            "回退总超时预算已耗尽，跳过降级阶段: %s", stage,
-                        )
-                        continue
 
                     if stage == 'hw_no_boost':
                         stage_label = f"{actual_encoder} 关闭质量增强"
@@ -8464,13 +8236,6 @@ class TaskProcessor:
                         stage_filter = vf_filter
                         stage_color_params = list(color_params)
 
-                    # 每个阶段只拿「总预算减去已用掉的部分」，且单阶段不得超过**该
-                    # 阶段自身编码器**的合理预算（否则硬编回退到 libx265 时会拿到
-                    # x264 的预算，长视频在编码中途被杀，连 x265 -> x264 那一级都
-                    # 轮不到）；用 60s 兜底避免预算耗尽时把阶段压成 0。
-                    stage_budget = _stage_budget(stage)
-                    stage_timeout = int(max(60.0, min(remaining_s, stage_budget)))
-
                     cmd_retry = self._build_embed_ffmpeg_cmd(
                         ffmpeg_bin=ffmpeg_bin,
                         input_video=simple_video,
@@ -8482,10 +8247,8 @@ class TaskProcessor:
                     )
                     task_logger.debug(f"回退FFmpeg命令({stage_label}): {' '.join(cmd_retry)}")
 
-                    retry_returncode, retry_error, retry_ready, _stage_timed_out = _execute_embed(
-                        cmd_retry, stage_timeout, stage_label, watch_frames=watch_frames,
-                    )
-                    if not _stage_timed_out and retry_returncode == 0 and retry_ready:
+                    retry_returncode, retry_error, retry_ready = _execute_embed(cmd_retry, stage_label)
+                    if retry_returncode == 0 and retry_ready:
                         self._finalize_embedded_video_output(simple_output, embedded_video_path)
                         _log_output_media_summary(embedded_video_path)
                         task_logger.info(f"字幕嵌入完成: {embedded_video_path}（{stage_label}回退）")
@@ -8520,8 +8283,7 @@ class TaskProcessor:
                 except Exception as e:
                     task_logger.warning(f"清理临时目录失败: {e}")
                     
-        except subprocess.TimeoutExpired:
-            task_logger.error("FFmpeg执行超时")
+        except TaskCancelledError:
             update_task(task_id, upload_progress=None, status=previous_status, silent=True)
             return None
         except FileNotFoundError:
@@ -8532,6 +8294,12 @@ class TaskProcessor:
             task_logger.error(f"嵌入字幕时发生错误: {str(e)}")
             update_task(task_id, upload_progress=None, status=previous_status, silent=True)
             return None
+
+        finally:
+            with _ACTIVE_TASKS_LOCK:
+                _ACTIVE_SUBTITLE_BURNS[task_id] -= 1
+                if not _ACTIVE_SUBTITLE_BURNS[task_id]:
+                    del _ACTIVE_SUBTITLE_BURNS[task_id]
 
     def _get_video_duration(self, video_path, task_logger):
         """获取视频时长（秒）"""

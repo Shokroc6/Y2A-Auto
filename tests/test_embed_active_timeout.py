@@ -16,7 +16,6 @@ from modules import task_manager as tm
 
 
 _DURATION = 293.474
-_INITIAL = 3521
 
 # Reconstructed from observed elapsed time/frame counters, not a user file/log.
 # The UHD/59.94 run still encoded frames and reached 283.53s at its old cutoff.
@@ -141,23 +140,25 @@ def test_advancing_burn_can_finish_past_old_absolute_cap(tmp_path):
     assert status == 0 and 'libx264' in cmd
 
 
-def test_advancing_uhd_burn_can_finish_past_initial_budget(tmp_path):
-    assert tm.TaskProcessor._estimate_embed_timeout(_DURATION, 'x264', 3840, 2160, '60000/1001') == _INITIAL
-    # The configured casing is normalized by the same production encoder path.
-    output, [(status, cmd)] = run_burn(tmp_path, [('advancing', 3620)], codec='X264')
-    assert output is not None, 'the running CPU encode was killed at its initial budget'
-    assert status == 0 and 'libx264' in cmd
+@pytest.mark.parametrize(('mode', 'encoder', 'codec', 'configure', 'expected'), [
+    ('silent', 'cpu', 'x264', {}, 'libx264'),
+    ('repeat', 'cpu', 'x264', {}, 'libx264'),
+    ('noise', 'cpu', 'x264', {}, 'libx264'),
+    ('stall', 'cpu', 'x264', {}, 'libx264'),
+    ('silent', 'nvidia', 'x264', {}, 'hevc_nvenc'),
+    ('silent', 'cpu', 'x265', {}, 'libx265'),
+    ('silent', 'cpu', 'x264', {'VIDEO_CUSTOM_PARAMS_ENABLED': True,
+                               'VIDEO_CUSTOM_PARAMS': '-c:v libx265'}, 'libx265'),
+])
+def test_burn_finishes_without_progress_past_all_former_deadlines(
+        tmp_path, mode, encoder, codec, configure, expected):
+    output, [(status, cmd)] = run_burn(tmp_path, [(mode, 250000)], scale=110000,
+                                     encoder=encoder, codec=codec, configure=configure)
+    assert status == 0 and expected in cmd
     assert Path(output).read_bytes() == b'synthetic encoded output'
 
 
-@pytest.mark.parametrize('mode', ['silent', 'repeat', 'noise', 'stall'])
-def test_no_new_frame_terminates_burn(tmp_path, caplog, mode):
-    output, [(status, _)] = run_burn(tmp_path, [(mode, 2800)])
-    assert output is None and status != 0
-    assert '连续 20 分钟无新视频帧' in caplog.text
-
-
-def test_natural_exit_before_first_frame_deadline(tmp_path, caplog):
+def test_natural_exit_without_first_frame(tmp_path, caplog):
     output, [(status, _)] = run_burn(tmp_path, [('silent', 600)])
     assert output is not None and status == 0
     assert 'FFmpeg处理超时' not in caplog.text
@@ -175,7 +176,7 @@ def test_natural_exit_is_not_a_timeout_when_observed_late(tmp_path, caplog):
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Popen.terminate uses TerminateProcess on Windows')
 def test_terminated_zero_exit_cannot_publish_partial_output(tmp_path):
-    output, [(status, _)] = run_burn(tmp_path, [('term_success', 2800)])
+    output, [(status, _)] = run_burn(tmp_path, [('term_success', 2800)], cancel=True)
     assert output is None and status == 0
     assert not list(tmp_path.glob('*with_subtitle*.mp4'))
 
@@ -188,12 +189,12 @@ def test_cancel_during_advancing_burn(tmp_path, caplog):
     assert 'FFmpeg处理超时' not in caplog.text
 
 
-def test_hardware_budget_unchanged_and_cpu_fallback_has_no_cap(tmp_path, caplog):
+def test_hardware_error_downgrades_to_cpu_without_deadline(tmp_path, caplog):
     output, [(hw_status, hw), (cpu_status, cpu)] = run_burn(
-        tmp_path, [('advancing', 2500), ('advancing', 4990)], encoder='nvidia', scale=1500)
+        tmp_path, [('error', 0), ('silent', 4990)], encoder='nvidia', scale=1500)
     assert output is not None and hw_status != 0 and cpu_status == 0
     assert 'hevc_nvenc' in hw and 'libx264' in cpu
-    assert '初始预算 1800 秒' in caplog.text
+    assert 'Unknown encoder' in caplog.text
 
 
 def test_x265_fallback_can_start_after_the_old_overall_deadline(tmp_path, caplog):
@@ -204,39 +205,11 @@ def test_x265_fallback_can_start_after_the_old_overall_deadline(tmp_path, caplog
     assert 'Unknown encoder' in caplog.text
 
 
-def test_custom_encoder_keeps_original_budget(tmp_path, caplog):
-    output, [(status, cmd)] = run_burn(tmp_path, [('advancing', 4100)], configure={
-        'VIDEO_CUSTOM_PARAMS_ENABLED': True, 'VIDEO_CUSTOM_PARAMS': '-c:v libx265',
-    })
-    assert output is None and status != 0 and 'libx265' in cmd
-    assert '初始预算 3521 秒' in caplog.text
-
-
-def test_libx265_keeps_its_original_budget(tmp_path):
-    output, [(status, cmd)] = run_burn(tmp_path, [('silent', 1500)], codec='x265')
-    assert output is not None and status == 0 and 'libx265' in cmd
-
-
-def test_first_and_last_frame_exact_idle_boundaries():
-    state = tm._EmbedFrameDeadline(0)
-    state.observe(0, 1199.999)
-    assert state.deadline == 1200
-    state.observe(3, 1200)
-    assert state.deadline == 1200  # A frame at the cutoff is too late.
-
-    state = tm._EmbedFrameDeadline(0)
-    state.observe(8, 1199.999)
-    assert state.deadline == 2399.999
-    state.observe(8, 2000)
-    state.observe(7, 2399.998)
-    state.observe(9, 2399.999)
-    assert state.deadline == 2399.999
-
-
-@pytest.mark.parametrize(('scheduled', 'manual_scan'), [(True, False), (False, False), (False, True)],
-                         ids=['scheduled', 'forced', 'manual-recovery'])
-def test_stale_reaper_skips_only_the_running_ffmpeg(tmp_path, monkeypatch, scheduled, manual_scan):
-    task_id = f'x264-watch-{scheduled}-{manual_scan}'
+@pytest.mark.parametrize(('scheduled', 'manual_scan', 'encoder'), [
+    (True, False, 'cpu'), (False, False, 'nvidia'), (False, True, 'nvidia'),
+], ids=['scheduled', 'forced', 'manual-recovery'])
+def test_stale_reaper_skips_burn_until_output_handoff(tmp_path, monkeypatch, scheduled, manual_scan, encoder):
+    task_id = f'burn-{scheduled}-{manual_scan}'
     monkeypatch.setattr(tm, 'DB_PATH', str(tmp_path / 'tasks.db'))
     tm.init_db()
     with closing(tm.get_db_connection()) as db, db:
@@ -249,9 +222,15 @@ def test_stale_reaper_skips_only_the_running_ffmpeg(tmp_path, monkeypatch, sched
 
     recoveries = []
 
+    scanned_after_exit = set()
+
     def scan(proc, elapsed):
-        if recoveries or elapsed < 1800 or proc.poll() is not None:
+        if elapsed < 1800:
             return
+        exited = proc.poll() == 0
+        if exited in scanned_after_exit:
+            return
+        scanned_after_exit.add(exited)
         make_stale()
         recoveries.append(tm.reset_stuck_tasks(skip_active=not manual_scan, cancel_active=not manual_scan))
         recoveries.append(tm.get_task(task_id)['status'])
@@ -260,8 +239,9 @@ def test_stale_reaper_skips_only_the_running_ffmpeg(tmp_path, monkeypatch, sched
         tm._mark_task_active(task_id)
     try:
         output, [(status, _)] = run_burn(tmp_path, [('advancing', 2650)], on_poll=scan,
-                                        real_db=True, task_id=task_id)
-        assert recoveries == [0, 'encoding_video']
+                                        real_db=True, task_id=task_id, encoder=encoder)
+        assert scanned_after_exit == {False, True}
+        assert recoveries == [0, 'encoding_video'] * 2
         assert output is not None and status == 0
         tm.update_task(task_id, status='encoding_video')
         make_stale()
@@ -274,17 +254,16 @@ def test_stale_reaper_skips_only_the_running_ffmpeg(tmp_path, monkeypatch, sched
             db.execute('DELETE FROM tasks WHERE id = ?', (task_id,))
 
 
-@pytest.mark.parametrize('cancel', [False, True], ids=['stall', 'cancel'])
-def test_blocked_progress_write_cannot_delay_child_shutdown(tmp_path, cancel):
+@pytest.mark.parametrize('encoder', ['cpu', 'nvidia'])
+def test_blocked_progress_write_cannot_delay_explicit_cancellation(tmp_path, encoder):
     exits = []
 
     def blocked(proc):
         if not exits:
-            if cancel:
-                tm.request_task_cancel('offline')
+            tm.request_task_cancel('offline')
             exits.append(proc.wait(timeout=5))
 
-    output, [(status, _)] = run_burn(tmp_path, [('advancing' if cancel else 'repeat', 2500)],
+    output, [(status, _)] = run_burn(tmp_path, [('advancing', 2500)], encoder=encoder,
                                     progress_write=blocked)
     assert exits and exits[0] != 0
     assert output is None and status != 0
