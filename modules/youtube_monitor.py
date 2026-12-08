@@ -8,6 +8,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 import socket
 import ssl
+import subprocess
 from typing import Optional, Dict, List, Any, Union, Tuple
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -981,6 +982,11 @@ class YouTubeMonitor:
                    f"频道模式: {config.get('channel_mode', 'latest')}")
         
         try:
+            channel_mode = config.get('channel_mode', 'latest')
+            exclude_channel_shorts = self._excludes_channel_shorts(config)
+            # Capture the next inclusive, whole-second cursor before either network lookup.
+            latest_watermark = (datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                                if exclude_channel_shorts and channel_mode == 'latest' else None)
             # 获取视频
             logger.info("开始获取视频数据...")
             # 每次运行前重置错误标记与预算跳过标记
@@ -988,16 +994,32 @@ class YouTubeMonitor:
             self._last_fetch_quota_skipped = False
             videos = self._fetch_trending_videos(config)
             logger.info(f"获取到 {len(videos)} 个视频")
+            if exclude_channel_shorts and (self._last_fetch_had_errors or self._last_fetch_quota_skipped):
+                raise RuntimeError('频道候选视频抓取不完整，无法核对 Shorts，本轮未处理')
             
             # 筛选视频
             logger.info("开始筛选视频...")
-            filtered_videos = self._filter_videos(videos, config)
+            shorts_by_channel = None
+            if exclude_channel_shorts:
+                # 先取得本轮所有候选频道的标签页；失败时尚未写入历史或进度。
+                shorts_by_channel = {
+                    channel_id: self._fetch_shorts_tab_ids(channel_id)
+                    for channel_id in dict.fromkeys(video['snippet']['channelId'] for video in videos)
+                }
+            original_filtered = self._filter_videos(videos, config, shorts_by_channel)
+            filtered_videos = original_filtered
+            strict_historical = exclude_channel_shorts and channel_mode == 'historical'
             logger.info(f"筛选后剩余 {len(filtered_videos)} 个视频")
             
             # 历史搬运模式需要考虑偏移量
-            if config.get('channel_mode') == 'historical':
+            if channel_mode == 'historical':
                 current_offset = config.get('historical_offset', 0)
                 if current_offset > 0:
+                    if strict_historical:
+                        prefix = filtered_videos[:current_offset]
+                        if len(prefix) != current_offset or not all(
+                                self._video_history_task_status(video['id'], config_id) for video in prefix):
+                            raise RuntimeError('无法按视频 ID 验证历史偏移量：将跳过的候选缺少成功入队记录，本轮未处理')
                     logger.info(f"历史搬运模式，跳过前 {current_offset} 个视频")
                     filtered_videos = filtered_videos[current_offset:]
                     logger.info(f"应用偏移量后剩余 {len(filtered_videos)} 个视频")
@@ -1016,20 +1038,21 @@ class YouTubeMonitor:
                 logger.info(f"本次最大添加到任务队列数量: {max_add_to_tasks}")
             
             for video in filtered_videos:
-                # 先去重：已处理过的直接跳过，不参与本轮统计
-                if self._is_video_processed(video['id'], config_id):
+                should_add_to_tasks = auto_add_enabled and added_count < max_add_to_tasks
+                # Strict historical runs must be able to fill previously recorded admission gaps.
+                if self._is_video_processed(video['id'], config_id) and not (
+                        strict_historical and should_add_to_tasks
+                        and not self._video_history_task_status(video['id'], config_id)):
                     logger.debug(f"视频已处理过，跳过: {video['title']}")
                     continue
 
-                # 未处理（新视频）：记录到历史（去重），并按配置决定是否加入任务队列。
-                should_add_to_tasks = auto_add_enabled and added_count < max_add_to_tasks
-
-                # 原子插入历史并按配置决定是否加入任务队列；并发运行抢到同一视频时返回 False。
+                # 原子插入历史并按配置入队；补偿入队不会新插入历史。
                 inserted = self._save_video_history(video, config_id, auto_add_to_tasks=should_add_to_tasks)
-                if not inserted:
+                if not inserted and not (strict_historical and should_add_to_tasks):
                     logger.debug(f"视频已被并发运行处理，跳过: {video['title']}")
                     continue
-                processed_count += 1
+                if inserted:
+                    processed_count += 1
 
                 task_added = bool(self._video_history_task_status(video['id'], config_id))
                 if should_add_to_tasks and task_added:
@@ -1053,7 +1076,10 @@ class YouTubeMonitor:
             # 更新最后运行时间。抓取错误或配额跳过都必须保留原时间游标，
             # 否则配额恢复后会永久漏掉跳过窗口内发布的视频。
             if not self._last_fetch_had_errors and not self._last_fetch_quota_skipped:
-                self._update_last_run_time(config_id)
+                if latest_watermark is None:
+                    self._update_last_run_time(config_id)
+                else:
+                    self._update_last_run_time(config_id, latest_watermark)
             else:
                 logger.warning("本次抓取不完整（错误或配额跳过），不更新last_run_time以避免漏掉新视频")
             
@@ -1066,10 +1092,11 @@ class YouTubeMonitor:
                        f"处理新视频: {processed_count}, 添加到任务队列: {added_count}{quota_note}")
             
             # 更新历史搬运进度（如果是历史模式）
-            if config.get('channel_mode') == 'historical':
-                # 获取应用偏移量前的完整筛选结果
-                original_filtered = self._filter_videos(videos, config)
-                self._update_historical_progress(config_id, original_filtered, added_count)
+            if channel_mode == 'historical':
+                self._update_historical_progress(
+                    config_id, original_filtered, added_count,
+                    verified_offset=current_offset if strict_historical else None,
+                )
             
             return True, f"监控完成，处理了 {processed_count} 个新视频，添加了 {added_count} 个到任务队列{quota_note}"
             
@@ -1289,6 +1316,8 @@ class YouTubeMonitor:
         for i, channel_id in enumerate(channel_ids, 1):
             if request_count >= max_requests:
                 logger.warning(f"达到请求限制 {max_requests}/{config.get('schedule_interval', 120)}分钟，跳过剩余 {len(channel_ids) - i + 1} 个频道")
+                if self._excludes_channel_shorts(config):
+                    had_error = True
                 break
                 
             try:
@@ -1305,11 +1334,7 @@ class YouTubeMonitor:
                 
                 all_videos.extend(videos)
                 logger.info(f"频道 {channel_id} 获取到 {len(videos)} 个视频")
-                
-                # 简单的速率限制
-                if request_count >= max_requests:
-                    break
-                    
+
             except Exception as e:
                 logger.error(f"获取频道 {channel_id} 视频失败: {str(e)}")
                 had_error = True
@@ -1512,6 +1537,7 @@ class YouTubeMonitor:
                 video_published = item['snippet']['publishedAt']
                 
                 # 检查开始时间
+                # Lower bound is inclusive so a publication in the watermark second is revisited.
                 if video_published < published_after:
                     continue
                 
@@ -1685,11 +1711,75 @@ class YouTubeMonitor:
         else:
             raise Exception("未知错误：重试次数耗尽但未捕获到具体异常")
     
-    def _filter_videos(self, videos, config):
+    @staticmethod
+    def _fetch_shorts_tab_ids(channel_id: str) -> set[str]:
+        if not isinstance(channel_id, str) or not re.fullmatch(r'UC[A-Za-z0-9_-]{22}', channel_id):
+            raise RuntimeError('无法核对 Shorts：无效的 YouTube 频道 ID')
+        from .youtube_handler import _find_yt_dlp_command
+
+        url = f'https://www.youtube.com/channel/{channel_id}/shorts'
+        error = f'无法核对频道 {channel_id} 的 Shorts 标签页，本轮未处理'
+        try:
+            result = subprocess.run(
+                [*_find_yt_dlp_command(logger), '--ignore-config', '--no-plugin-dirs',
+                 '--no-cache-dir', '--skip-download', '--flat-playlist', '--dump-single-json',
+                 '--abort-on-error', '--verbose', '--retries', '0', '--extractor-retries', '0',
+                 '--socket-timeout', '12', url],
+                capture_output=True, encoding='utf-8', errors='replace', timeout=90,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f'{error}（请求超时）') from None
+        except OSError:
+            raise RuntimeError(f'{error}（无法运行 yt-dlp）') from None
+
+        diagnostics = [line.strip() for line in result.stderr.splitlines()
+                       if line.lstrip().startswith(('WARNING:', 'ERROR:'))]
+        no_tab = f'ERROR: [youtube:tab] {channel_id}: This channel does not have a shorts tab'
+        # yt-dlp reports a repeated continuation only at debug level, and can still exit zero.
+        looped = 'Detected YouTube feed looping' in result.stderr
+        if result.returncode == 1 and not result.stdout.strip() and diagnostics == [no_tab] and not looped:
+            return set()
+        if result.returncode or diagnostics or looped:
+            raise RuntimeError(f'{error}（yt-dlp 报告错误、警告或分页不完整）')
+
+        try:
+            tab = json.loads(result.stdout)
+        except ValueError:
+            raise RuntimeError(f'{error}（标签页数据不完整）') from None
+        if (not isinstance(tab, dict) or tab.get('_type') != 'playlist'
+                or tab.get('extractor_key') != 'YoutubeTab' or tab.get('id') != channel_id
+                or tab.get('channel_id') != channel_id or tab.get('webpage_url') != url
+                or not isinstance(tab.get('entries'), list) or not tab['entries']
+                or tab.get('playlist_count') != len(tab['entries'])):
+            raise RuntimeError(f'{error}（标签页身份或列表完整性无法验证）')
+        ids = set()
+        for entry in tab['entries']:
+            video_id = entry.get('id') if isinstance(entry, dict) else None
+            if (not isinstance(video_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id)
+                    or entry.get('_type') != 'url' or entry.get('ie_key') != 'Youtube'
+                    or entry.get('url') != f'https://www.youtube.com/shorts/{video_id}'):
+                raise RuntimeError(f'{error}（条目不完整或非 Shorts 链接）')
+            ids.add(video_id)
+        return ids
+
+    def _excludes_channel_shorts(self, config):
+        return (bool(str(config.get('channel_ids') or '').strip())
+                and config.get('channel_mode', 'latest') in ('latest', 'historical')
+                and 'short' not in self._allowed_video_types(config))
+
+    @staticmethod
+    def _allowed_video_types(config):
+        raw_types = config.get('video_types')
+        return ([t.strip() for t in str(raw_types).split(',') if t.strip()]
+                if raw_types is not None else ['video', 'short', 'live'])
+
+    def _filter_videos(self, videos, config, shorts_by_channel=None):
         """根据配置筛选视频"""
         filtered = []
         
         for video in videos:
+            if shorts_by_channel is not None and video['id'] in shorts_by_channel[video['snippet']['channelId']]:
+                continue
             # 基本信息
             video_info = {
                 'id': video['id'],
@@ -1702,9 +1792,9 @@ class YouTubeMonitor:
                 'like_count': int(video['statistics'].get('likeCount', 0)),
                 'comment_count': int(video['statistics'].get('commentCount', 0))
             }
-            # 基于 API 字段的内容类型判定：live 优先，其次 shorts，再否则 video
+            # 严格频道过滤已排除标签页成员；其余模式保留原有分类。
             try:
-                video_info['video_type'] = self._detect_video_type(video)
+                video_info['video_type'] = self._detect_video_type(video, check_shorts=shorts_by_channel is None)
             except Exception:
                 video_info['video_type'] = 'video'
             
@@ -1720,7 +1810,7 @@ class YouTubeMonitor:
         # 且其余候选永远没有机会参与去重（见 Issue #125）。
         return filtered
 
-    def _detect_video_type(self, video: Dict[str, Any]) -> str:
+    def _detect_video_type(self, video: Dict[str, Any], *, check_shorts: bool = True) -> str:
         """根据 API 字段判定视频类型: live / short / video
         - live: 有 liveStreamingDetails 或 snippet.liveBroadcastContent in {live, upcoming}
         - short: 结合 API 信号判定 Shorts（不单纯依赖时长）：
@@ -1735,7 +1825,7 @@ class YouTubeMonitor:
             return 'live'
 
         # Shorts 判定
-        if self._is_shorts(video):
+        if check_shorts and self._is_shorts(video):
             return 'short'
 
         return 'video'
@@ -1834,8 +1924,7 @@ class YouTubeMonitor:
                 logger.warning(f"日期比较失败: {str(e)}")
         
         # 类型过滤
-        allowed_types = str(config.get('video_types', 'video,short,live')).split(',') if config.get('video_types') is not None else ['video','short','live']
-        allowed_types = [t.strip() for t in allowed_types if t.strip()]
+        allowed_types = self._allowed_video_types(config)
         # 兼容旧记录：若未检测出类型，按普通视频处理
         vtype = video_info.get('video_type', 'video')
         if allowed_types and vtype not in allowed_types:
@@ -2172,18 +2261,23 @@ class YouTubeMonitor:
             logger.error(f"计算历史搬运时间范围失败: {str(e)}")
             return None, None, 0
     
-    def _update_historical_progress(self, config_id, all_filtered_videos, added_count):
+    def _update_historical_progress(self, config_id, all_filtered_videos, added_count, *, verified_offset=None):
         """更新历史搬运进度"""
         try:
-            # 获取当前配置
-            config = self.get_monitor_config(config_id)
-            if not config:
-                return
-            
-            current_offset = config.get('historical_offset', 0)
-            
             # 更新偏移量
-            new_offset = current_offset + added_count
+            if verified_offset is not None:
+                # The old prefix was checked before admission. Scan beyond it, including
+                # preexisting successes, until the first ID without a durable receipt.
+                new_offset = verified_offset
+                for video in all_filtered_videos[verified_offset:]:
+                    if not self._video_history_task_status(video['id'], config_id):
+                        break
+                    new_offset += 1
+            else:
+                config = self.get_monitor_config(config_id)
+                if not config:
+                    return
+                new_offset = config.get('historical_offset', 0) + added_count
             
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
@@ -2202,13 +2296,13 @@ class YouTubeMonitor:
         except Exception as e:
             logger.error(f"更新历史搬运进度失败: {str(e)}")
     
-    def _update_last_run_time(self, config_id):
+    def _update_last_run_time(self, config_id, watermark=None):
         """更新最后运行时间"""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                'UPDATE monitor_configs SET last_run_time = CURRENT_TIMESTAMP WHERE id = ?',
-                (config_id,)
+                'UPDATE monitor_configs SET last_run_time = COALESCE(?, CURRENT_TIMESTAMP) WHERE id = ?',
+                (watermark, config_id)
             )
             conn.commit()
     
