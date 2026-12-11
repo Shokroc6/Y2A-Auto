@@ -4048,7 +4048,10 @@ def schedule_download_cleanup():
         scheduler = BackgroundScheduler()
         def _job():
             cleanup_downloads(int(config.get('DOWNLOAD_CLEANUP_HOURS', 72)))
-        scheduler.add_job(_job, 'interval', hours=interval_hours, id='download_cleanup', replace_existing=True)
+        scheduler.add_job(
+            _job, 'interval', hours=interval_hours, id='download_cleanup',
+            replace_existing=True, misfire_grace_time=300,
+        )
         scheduler.start()
         return scheduler
     except Exception as e:
