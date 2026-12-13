@@ -12,7 +12,7 @@ import subprocess
 from typing import Optional, Dict, List, Any, Union, Tuple
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import DEFAULT_HTTP_TIMEOUT_SEC
+from googleapiclient.http import DEFAULT_HTTP_TIMEOUT_SEC, HttpRequest
 import httplib2
 import threading
 import time
@@ -124,8 +124,21 @@ MONITOR_CONFIG_FIELD_DEFAULTS: Dict[str, Any] = {
 
 MONITOR_CONFIG_DB_FIELDS: Tuple[str, ...] = tuple(MONITOR_CONFIG_FIELD_DEFAULTS.keys())
 
+# 本进程启动时间：早于它的运行锁来自已退出的旧进程，可在启动时安全清除。
+_PROCESS_STARTED_AT = time.time()
+# 同一进程内的监控运行逐个执行；后到的运行等待而不是被丢弃。
+_MONITOR_RUN_LOCK = threading.Lock()
+
 # 标题关键词里用引号包住含空格的短语，如 "deep sleep"，整体作为单个关键词
 _TITLE_KEYWORD_QUOTED_RE = re.compile(r'"([^"]*)"|“([^”]*)”')
+
+
+class _OwnHttpRequest(HttpRequest):
+    """每个 API 请求持有独立的 httplib2.Http，避免多线程共用同一 TLS 连接。"""
+
+    def __init__(self, new_http, *args, **kwargs):
+        super().__init__(new_http(), *args, **kwargs)
+        self.new_http = new_http
 
 
 class YouTubeMonitor:
@@ -328,6 +341,11 @@ class YouTubeMonitor:
                     claimed_at REAL NOT NULL
                 )
             ''')
+            # 进程崩溃时残留的运行锁会阻塞后续运行直到 TTL 过期；本进程的锁不会早于启动时间。
+            stale = cursor.execute('DELETE FROM monitor_run_claim WHERE claimed_at < ?',
+                                   (_PROCESS_STARTED_AT,)).rowcount
+            if stale:
+                logger.warning(f"已清除 {stale} 个上次进程遗留的监控运行锁")
 
             conn.commit()
         
@@ -498,8 +516,6 @@ class YouTubeMonitor:
             http_timeout = DEFAULT_HTTP_TIMEOUT_SEC
 
         proxy_url = self._resolve_api_proxy_url(runtime_config)
-        self._api_proxy_enabled = bool(proxy_url)
-
         if proxy_url:
             return httplib2.Http(
                 timeout=http_timeout,
@@ -515,24 +531,29 @@ class YouTubeMonitor:
         else:
             config = dict(runtime_config)
         self.api_key = str(config.get('YOUTUBE_API_KEY') or self.api_key or '').strip()
-        self.youtube = None
-        self.youtube_http = None
         self._api_proxy_enabled = False
         self._last_api_init_error = None
 
         if not self.api_key:
+            self.youtube = None
+            self.youtube_http = None
             logger.info("YouTube API密钥未配置，跳过监控 API 初始化")
             self._last_api_init_error = API_INIT_STATUS_MISSING_API_KEY
             return False, API_INIT_STATUS_MISSING_API_KEY
 
         try:
-            self.youtube_http = self._build_youtube_http(config)
-            self.youtube = build(
+            # httplib2.Http 不是线程安全的：每个请求使用自己的 transport，监控线程间不共享连接。
+            youtube_http = self._build_youtube_http(config)
+            self._api_proxy_enabled = bool(self._resolve_api_proxy_url(config))
+            new_http = lambda: self._build_youtube_http(config)
+            youtube = build(
                 'youtube',
                 'v3',
                 developerKey=self.api_key,
-                http=self.youtube_http,
+                http=youtube_http,
+                requestBuilder=lambda _http, *args, **kwargs: _OwnHttpRequest(new_http, *args, **kwargs),
             )
+            self.youtube_http, self.youtube = youtube_http, youtube
             status_code = self._get_api_init_success_status()
             self._last_api_init_error = None
             if status_code == API_INIT_STATUS_PROXY_READY:
@@ -945,7 +966,11 @@ class YouTubeMonitor:
             logger.warning(f"释放监控运行锁失败，配置ID: {config_id}: {exc}")
 
     def run_monitor(self, config_id: int) -> Tuple[bool, str]:
-        """执行监控任务"""
+        """执行监控任务；同一进程内的监控运行依次执行，后到者等待。"""
+        with _MONITOR_RUN_LOCK:
+            return self._run_monitor(config_id)
+
+    def _run_monitor(self, config_id: int) -> Tuple[bool, str]:
         logger.info(f"开始执行监控任务，配置ID: {config_id}")
         
         # 添加调试日志 - 检查 YouTube API 对象状态
@@ -1694,13 +1719,14 @@ class YouTubeMonitor:
                 else:
                     raise
             except ssl.SSLError as e:
-                # 记录并重试，同时尝试重建客户端
+                # 记录并重试；只为本请求换一个新连接，不影响其他线程的客户端
                 last_exception = e
-                logger.warning(f"SSL错误，准备重试并重建API客户端: {str(e)}")
-                self._init_youtube_api()
+                logger.warning(f"SSL错误，准备使用新连接重试: {str(e)}")
+                self._renew_request_http(request)
             except OSError as e:
                 # 网络层错误，重试
                 last_exception = e
+                self._renew_request_http(request)
             attempt += 1
             sleep_time = backoff_seconds * (2 ** (attempt - 1))
             logger.warning(f"调用 {description} 失败（第 {attempt} 次），{type(last_exception).__name__}: {last_exception}，{sleep_time:.1f}s 后重试...")
@@ -1711,6 +1737,12 @@ class YouTubeMonitor:
         else:
             raise Exception("未知错误：重试次数耗尽但未捕获到具体异常")
     
+    @staticmethod
+    def _renew_request_http(request: Any) -> None:
+        """重试前为本请求换一个新 transport；其他线程的请求不受影响。"""
+        if isinstance(request, _OwnHttpRequest):
+            request.http = request.new_http()
+
     @staticmethod
     def _fetch_shorts_tab_ids(channel_id: str) -> set[str]:
         if not isinstance(channel_id, str) or not re.fullmatch(r'UC[A-Za-z0-9_-]{22}', channel_id):
