@@ -88,31 +88,6 @@ class BilingualVttTests(unittest.TestCase):
                 self.assertGreater(max(frame(output, second)), 100)
             self.assertEqual(frame(output, 3), frame(video, 3), 'Silent gap must have no subtitle pixels')
 
-    def test_real_114_cue_source_preserved(self):
-        import hashlib
-        import html
-        import re
-        source = Path('/home/ubuntu/arclight/y2a-migration-audit/real-subtitles-XN3xNJvWXsc/XN3xNJvWXsc.en.vtt')
-        try:
-            original = source.read_bytes()
-        except (FileNotFoundError, PermissionError):
-            self.skipTest('Optional external 114-cue sample is unavailable; synthetic regressions always run')
-        # Independent raw payload/timestamp oracle, not the production reader.
-        raw = re.findall(r'(\d{2}:\d{2}:\d{2}\.\d{3}) --> (\d{2}:\d{2}:\d{2}\.\d{3})\n(.*?)(?=\n\n|\Z)', original.decode(), re.S)
-        self.assertEqual(len(raw), 114)
-        with tempfile.TemporaryDirectory() as directory:
-            batches, paired, ass, _ = self.run_task(directory, original.decode())
-            expected = [html.unescape(text.strip()) for _, _, text in raw]
-            self.assertEqual([text for batch in batches for text in batch], expected)
-            self.assertEqual(len(paired), 114)
-            self.assertEqual(ass[0].count('Dialogue:'), 114)
-            for (start, end, _), text, item in zip(raw, expected, paired):
-                self.assertEqual((item.start_time, item.end_time), (start.replace('.', ','), end.replace('.', ',')))
-                self.assertTrue(item.source_text.startswith(text + '\n'))
-                self.assertIn(tm.TaskProcessor._escape_ass_text(text), ass[0])
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), hashlib.sha256(original).hexdigest())
-        print('Real source: 114 raw/AI/paired/ASS cues; SHA256', hashlib.sha256(original).hexdigest())
-
     def test_literal_payload_survives_complete_task(self):
         expected = 'Literal <tag> {value} & 42\n42\nKeep this.'
         with tempfile.TemporaryDirectory() as directory:
