@@ -1504,9 +1504,9 @@ class YouTubeMonitor:
             # 根据频道模式调整获取数量
             channel_mode = config.get('channel_mode', 'latest')
             if channel_mode == 'historical':
-                # 历史搬运模式，获取更多视频，支持分页
+                # 历史搬运：按页往回翻，直到越过开始日期或播放列表结束，不设固定条数上限
                 max_results_per_page = 50  # YouTube API单次最大50
-                max_total_videos = 500  # 最多检查500个视频
+                max_total_videos = None
             else:
                 # 最新跟进模式
                 max_results_per_page = config.get('latest_max_results', 20)
@@ -1517,9 +1517,10 @@ class YouTubeMonitor:
             next_page_token = None
             videos_fetched = 0
             
-            while videos_fetched < max_total_videos:
+            while max_total_videos is None or videos_fetched < max_total_videos:
                 # 计算本次请求的数量
-                current_page_size = min(max_results_per_page, max_total_videos - videos_fetched)
+                current_page_size = (max_results_per_page if max_total_videos is None
+                                     else min(max_results_per_page, max_total_videos - videos_fetched))
                 
                 playlist_params = {
                     'part': 'snippet',

@@ -235,7 +235,7 @@ class SearchKeywordQueryTests(unittest.TestCase):
 
 
 class HistoricalPlaylistDetailsTests(unittest.TestCase):
-    def _fetch(self, count, *, missing=(), fail_second_batch=False):
+    def _fetch(self, count, *, missing=(), fail_second_batch=False, older=0, playlist_calls=None):
         monitor = YouTubeMonitor.__new__(YouTubeMonitor)
         monitor._last_fetch_had_errors = False
         video_ids = [f'v{i:03d}' for i in range(count)]
@@ -255,6 +255,10 @@ class HistoricalPlaylistDetailsTests(unittest.TestCase):
         playlist.append({'snippet': {
             'publishedAt': timestamp(-1), 'resourceId': {'videoId': 'too-old'},
         }})
+        # Uploads older than the start date; paging must stop instead of reading them all.
+        playlist.extend({'snippet': {
+            'publishedAt': timestamp(-2 - i), 'resourceId': {'videoId': f'old{i:03d}'},
+        }} for i in range(older))
         details = {vid: _make_raw_video(vid) for vid in video_ids if vid not in missing}
         for i, vid in enumerate(video_ids):
             if vid in details:
@@ -269,6 +273,8 @@ class HistoricalPlaylistDetailsTests(unittest.TestCase):
             if request == 'channels.list':
                 return {'items': [{'contentDetails': {'relatedPlaylists': {'uploads': 'UUtest'}}}]}
             if request == 'playlistItems.list':
+                if playlist_calls is not None:
+                    playlist_calls.append(params)
                 offset = int(params.get('pageToken', 0))
                 end = offset + params['maxResults']
                 items = playlist[offset:end]
@@ -301,6 +307,22 @@ class HistoricalPlaylistDetailsTests(unittest.TestCase):
                 self.assertEqual([len(batch) for batch in batches], expected_sizes)
                 self.assertEqual([vid for batch in batches for vid in batch], expected_ids[::-1])
                 self.assertEqual([video['id'] for video in videos], expected_ids)
+
+    def test_history_beyond_five_hundred_uploads_is_reached(self):
+        calls = []
+        videos, batches, had_error = self._fetch(620, playlist_calls=calls)
+        self.assertFalse(had_error)
+        self.assertEqual([video['id'] for video in videos], [f'v{i:03d}' for i in range(620)])
+        self.assertEqual(sum(len(batch) for batch in batches), 620)
+        self.assertTrue(all(call['maxResults'] == 50 for call in calls))
+
+    def test_paging_stops_after_crossing_start_date(self):
+        calls = []
+        videos, _batches, had_error = self._fetch(120, older=400, playlist_calls=calls)
+        self.assertFalse(had_error)
+        self.assertEqual(len(videos), 120)
+        # 1 newer + 120 in range + first older item fit in 3 pages; the other old pages are not read.
+        self.assertEqual(len(calls), 3)
 
     def test_second_batch_error_marks_fetch_incomplete_without_partial_results(self):
         videos, batches, had_error = self._fetch(51, fail_second_batch=True)
