@@ -1986,7 +1986,7 @@ def get_all_tasks():
     """
     conn = get_db_connection()
     try:
-        cursor = conn.execute('SELECT * FROM tasks ORDER BY created_at DESC')
+        cursor = conn.execute('SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC')
         return [dict(row) for row in cursor.fetchall()]
     except Exception as e:
         logger.error(f"获取所有任务失败: {str(e)}")
@@ -2016,7 +2016,7 @@ def get_tasks_paginated(page=1, per_page=20):
         offset = (page - 1) * per_page
         
         # 获取分页数据
-        cursor = conn.execute('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?', 
+        cursor = conn.execute('SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?', 
                             (per_page, offset))
         tasks = [dict(row) for row in cursor.fetchall()]
         
@@ -2059,7 +2059,7 @@ def get_tasks_by_status(status):
     """
     conn = get_db_connection()
     try:
-        cursor = conn.execute('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC', (status,))
+        cursor = conn.execute('SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC, rowid ASC', (status,))
         return [dict(row) for row in cursor.fetchall()]
     except Exception as e:
         logger.error(f"获取{status}状态任务失败: {str(e)}")
@@ -3152,7 +3152,7 @@ class TaskProcessor:
                 )
                 return
             
-            # 按创建时间排序，启动最早的pending任务
+            # 按创建时间排序，启动最早的pending任务；同一秒入队的按入队先后（依赖 get_tasks_by_status 的 rowid 升序与稳定排序）
             pending_tasks.sort(key=lambda x: x['created_at'])
             next_task = pending_tasks[0]
             
