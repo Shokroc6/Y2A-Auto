@@ -3622,7 +3622,7 @@ class TaskProcessor:
             task_logger.warning(f'YouTube 自动字幕去滚动跳过: {type(exc).__name__}')
 
     def _skip_unavailable_source_subtitles(self, task_id, task, task_dir, task_logger):
-        """Require explicit absence of caption tracks and no subtitle artifacts."""
+        """Require explicit absence of usable source tracks and no subtitle artifacts."""
         if _is_asr_enabled(self.config):
             return False
         if task.get('subtitle_path_original') or task.get('subtitle_path_translated'):
@@ -3638,6 +3638,7 @@ class TaskProcessor:
         if task.get('error_category') and not legacy_missing_error:
             return False
         try:
+            from modules.youtube_handler import _only_foreign_auto_captions
             # Include rejected/partial files and failure diagnostics: never hide damage.
             if any(re.search(r'\.(srt|vtt|ass|ssa|ttml|srv[123])(?:\.|$)', name, re.I)
                    or name.startswith('translated_') for name in os.listdir(task_dir)):
@@ -3650,7 +3651,10 @@ class TaskProcessor:
             for key in ('subtitles', 'automatic_captions'):
                 tracks = metadata.get(key)
                 # yt-dlp's live_chat is chat replay, not a caption track.
-                if not isinstance(tracks, dict) or any(track != 'live_chat' for track in tracks):
+                if not isinstance(tracks, dict):
+                    return False
+                if any(track != 'live_chat' for track in tracks) and not (
+                        key == 'automatic_captions' and _only_foreign_auto_captions(self.config, tracks)):
                     return False
         except (OSError, ValueError, TypeError):
             return False

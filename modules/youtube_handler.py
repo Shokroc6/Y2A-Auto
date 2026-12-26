@@ -334,6 +334,28 @@ def _select_source_subtitle(config: dict[str, Any], info: dict[str, Any]) -> tup
     return None
 
 
+def _only_foreign_auto_captions(config: dict[str, Any], tracks: dict[str, Any]) -> bool:
+    """True if YouTube's own auto captions are all in another language than the source.
+
+    Bilingual mode only downloads the source language, so such a video has nothing to
+    download: a source-language entry here is just a machine translation (``tlang``).
+    """
+    if not (config.get('SUBTITLE_BILINGUAL_ENABLED') and config.get('SUBTITLE_TRANSLATION_ENABLED')):
+        return False
+    source = str(config.get('SUBTITLE_SOURCE_LANGUAGE', 'auto') or 'auto')
+    base = ('en' if source == 'auto' else source).split('-', 1)[0]
+    originals = set()
+    for key, formats in tracks.items():
+        if key == 'live_chat':
+            continue
+        if not isinstance(formats, list) or not formats or not all(isinstance(f, dict) for f in formats):
+            return False
+        if not any('tlang' in parse_qs(urlparse(f.get('url') or '').query) for f in formats):
+            originals.add(key)
+    return any(key.endswith('-orig') for key in originals) and not any(
+        key.split('-', 1)[0] == base for key in originals)
+
+
 def _build_subtitle_download_args(
     config: dict[str, Any] | None,
     *,

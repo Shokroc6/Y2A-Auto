@@ -13,6 +13,15 @@ from modules import task_manager as tm
 LIVE_CHAT = {'live_chat': [{'ext': 'json', 'protocol': 'youtube_live_chat_replay'}]}
 
 
+def auto_tracks(original, *translated):
+    """YouTube's shape: one spoken-language original plus machine translations of it."""
+    url = f'https://www.youtube.com/api/timedtext?lang={original}&fmt=vtt'
+    tracks = {code: [{'ext': 'vtt', 'url': f'{url}&tlang={code}'}] for code in translated}
+    tracks[original] = [{'ext': 'vtt', 'url': url}]
+    tracks[f'{original}-orig'] = [{'ext': 'vtt', 'url': url}]
+    return tracks
+
+
 class NoSourceSubtitleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -43,6 +52,47 @@ class NoSourceSubtitleTests(unittest.TestCase):
     def test_live_chat_only_is_not_a_source_caption(self):
         self.metadata.write_text(json.dumps({'subtitles': LIVE_CHAT, 'automatic_captions': {}}))
         self._assert_normal_no_source()
+
+    def test_only_foreign_auto_captions_is_no_source(self):
+        # Sound effects misheard as Russian: English exists only as a translation of that track.
+        for manual in ({}, LIVE_CHAT):
+            with self.subTest(manual=manual):
+                self.task.update(status='pending', subtitle_warning_message=None)
+                self.metadata.write_text(json.dumps(
+                    {'subtitles': manual, 'automatic_captions': auto_tracks('ru', 'en', 'zh-Hans')}))
+                self._assert_normal_no_source()
+
+    def test_foreign_auto_captions_recover_the_recorded_missing_error(self):
+        self.metadata.write_text(json.dumps({'subtitles': {}, 'automatic_captions': auto_tracks('es', 'en')}))
+        self.task.update(status='failed', error_category='subtitle_translation_failed',
+                         error_message='字幕翻译未通过验收，已停止自动上传；请检查保留的字幕产物。')
+        self.assertIsNotNone(self.processor._prepare_subtitle_for_upload('offline', self.logger))
+        self.assertIsNone(self.task['error_category'])
+
+    def test_foreign_auto_captions_exception_stays_narrow(self):
+        foreign = auto_tracks('ru', 'en')
+        no_original = {'en': foreign['en'], 'ru': foreign['ru']}
+        for name, metadata, config in [
+            ('manual foreign track', {'subtitles': {'ru': [{'ext': 'vtt'}]}, 'automatic_captions': foreign}, {}),
+            ('english original', {'subtitles': {}, 'automatic_captions': auto_tracks('en', 'ru')}, {}),
+            ('regional english original', {'subtitles': {}, 'automatic_captions': auto_tracks('en-GB', 'ru')}, {}),
+            ('english original, auto captions off', {'subtitles': {}, 'automatic_captions': auto_tracks('en', 'ru')},
+             {'YOUTUBE_AUTO_GENERATED_SUBTITLES_ENABLED': False}),
+            ('both originals', {'subtitles': {}, 'automatic_captions': {**foreign, **auto_tracks('en')}}, {}),
+            ('original not identified', {'subtitles': {}, 'automatic_captions': no_original}, {}),
+            ('source language is the original', {'subtitles': {}, 'automatic_captions': foreign},
+             {'SUBTITLE_SOURCE_LANGUAGE': 'ru'}),
+            ('single-language mode downloads every track', {'subtitles': {}, 'automatic_captions': foreign},
+             {'SUBTITLE_BILINGUAL_ENABLED': False}),
+            ('malformed formats', {'subtitles': {}, 'automatic_captions': {**foreign, 'en': None}}, {}),
+        ]:
+            with self.subTest(name):
+                self.metadata.write_text(json.dumps(metadata))
+                self.task.update(status='pending', error_category=None, subtitle_warning_message=None)
+                with patch.dict(self.processor.config, {'YOUTUBE_AUTO_GENERATED_SUBTITLES_ENABLED': True, **config}):
+                    self.assertFalse(self.processor._skip_unavailable_source_subtitles(
+                        'offline', self.task, str(self.directory), self.logger))
+                self.assertNotEqual(self.task.get('subtitle_warning_message'), 'no_source_subtitle')
 
     def _assert_normal_no_source(self):
         self.assertTrue(self.processor._translate_subtitle('offline', self.logger))
