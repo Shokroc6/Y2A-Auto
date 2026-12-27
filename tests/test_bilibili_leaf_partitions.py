@@ -12,11 +12,20 @@ class BilibiliLeafPartitionTests(unittest.TestCase):
         self.ids = [partition['id'] for partition in self.partitions]
 
     def test_only_sub_zones_are_offered_once(self):
-        subs = {str(sub['tid']) for zone in self.zones for sub in zone.get('sub') or [] if sub.get('tid')}
+        subs = {str(sub['tid']) for zone in self.zones if zone.get('tid') != 202
+                for sub in zone.get('sub') or [] if sub.get('tid')}
         self.assertEqual(set(self.ids), subs)
         self.assertEqual(len(self.ids), len(set(self.ids)))
         for top_level in ('4', '36', '160', '188', '217'):
             self.assertNotIn(top_level, self.ids)
+
+    def test_news_zone_for_certified_accounts_is_not_offered(self):
+        news = next(zone for zone in self.zones if zone.get('tid') == 202)
+        self.assertEqual({sub['tid'] for sub in news['sub']}, {203, 204, 205, 206})
+        self.assertFalse({'202', '203', '204', '205', '206'} & set(self.ids))
+        # Entertainment, film and animation news are ordinary zones.
+        for open_zone in ('184', '170', '51'):
+            self.assertIn(open_zone, self.ids)
 
     def test_zones_listed_at_both_levels_stay_available(self):
         parents = {partition['id']: partition['parent_name'] for partition in self.partitions}
