@@ -1341,7 +1341,9 @@ def flatten_partitions(id_mapping_data):
 
 def flatten_bilibili_partitions(zone_data):
     """
-    将 Bilibili video_zone.get_zone_list_sub() 扁平化为分区列表。
+    将 Bilibili video_zone.get_zone_list_sub() 扁平化为可投稿的二级分区列表。
+
+    不含一级分区：投到一级分区的稿件会被 B 站归入「生活 / 日常」。
 
     Args:
         zone_data (list): bilibili分区原始数据
@@ -1357,20 +1359,7 @@ def flatten_bilibili_partitions(zone_data):
         if not isinstance(item, dict):
             continue
 
-        parent_tid = item.get("tid")
         parent_name = safe_str(item.get("name"))
-        parent_desc = safe_str(item.get("desc"))
-
-        # 跳过“全部分区”等无效顶层
-        if parent_tid not in (None, "", 0, "0") and parent_name:
-            partitions.append(
-                {
-                    "id": str(parent_tid),
-                    "name": parent_name,
-                    "description": parent_desc,
-                    "parent_name": "",
-                }
-            )
 
         for sub in item.get("sub", []) or []:
             if not isinstance(sub, dict):
