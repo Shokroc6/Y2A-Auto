@@ -735,6 +735,20 @@ def _get_missing_required_translation_fields(task, config) -> list:
     return missing_fields
 
 
+def _load_partition_source_info(task) -> dict:
+    """Channel name and YouTube category from downloaded metadata; {} if unreadable."""
+    try:
+        with open(task.get('metadata_json_path_local') or '', encoding='utf-8') as metadata_file:
+            metadata = json.load(metadata_file)
+        categories = metadata.get('categories') or []
+        return {
+            'channel': _normalize_task_text(metadata.get('uploader') or metadata.get('channel')),
+            'youtube_category': _normalize_task_text(categories[0] if isinstance(categories, list) and categories else ''),
+        }
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def _build_missing_translation_review_message(field_names) -> str:
     labels = {
         'title': '标题',
@@ -8696,6 +8710,7 @@ class TaskProcessor:
         tags_generated = _normalize_tags_list(task.get('tags_generated'))
         if task.get('tags_generated') and not tags_generated:
             task_logger.warning("解析 AI 标签失败或标签为空，分区推荐将忽略标签上下文")
+        source_info = _load_partition_source_info(task)
         upload_target = _get_task_upload_target(task)
 
         openai_config = {
@@ -8779,6 +8794,7 @@ class TaskProcessor:
                 title_translated=title_translated,
                 description_translated=description_translated,
                 tags=tags_generated,
+                source_info=source_info,
                 openai_config=openai_config,
                 task_id=task_id,
                 cover_path=cover_path,
@@ -8801,6 +8817,7 @@ class TaskProcessor:
                         title_translated=title_translated,
                         description_translated=description_translated,
                         tags=tags_generated,
+                        source_info=source_info,
                         openai_config=openai_config,
                         task_id=task_id,
                         cover_path=cover_path,
@@ -8820,6 +8837,7 @@ class TaskProcessor:
                         title_translated=title_translated,
                         description_translated=description_translated,
                         tags=tags_generated,
+                        source_info=source_info,
                         openai_config=openai_config,
                         task_id=task_id,
                         cover_path=cover_path,
