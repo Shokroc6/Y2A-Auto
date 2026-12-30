@@ -2611,7 +2611,8 @@ class YouTubeMonitor:
                 minutes=interval_minutes,
                 id=job_id,
                 args=[config_id],
-                replace_existing=True
+                replace_existing=True,
+                misfire_grace_time=600,  # 默认仅 1 秒，稍有延迟就会整轮跳过
             )
             
             if not self.scheduler.running:
